@@ -80,10 +80,10 @@ def bridge_cmd(cmd: str, timeout: float = 5.0) -> dict:
 
 
 def build_handshake_payload(epoch: int = 1, rng_seed: int = 424242) -> bytes:
-    # PacketType.Handshake = 1, ProtocolVersion = 2, epoch, rng_seed, pWep, sWep, super, charm, hasDlc=1, stage=0 (Hello), version="1.3.3"
+    # PacketType.Handshake = 1, ProtocolVersion = 2, epoch, rng_seed, pWep, sWep, super, charm, hasDlc=1, stage=0 (Hello), version="1.3.4"
     return (
         struct.pack("<BIIiiiiiBB", 1, 2, epoch, rng_seed, 1456773641, 0, 1456815409, 1522153206, 1, 0)
-        + b"\x051.3.3"
+        + b"\x051.3.4"
     )
 
 
@@ -182,6 +182,7 @@ def main() -> int:
         print(f"[QA] Step 2 PASS - Status after Peer Handshake: {json.dumps(status)}")
         assert status["connected"] is True, "Expected connected=true after peer Handshake"
         assert status["multiplayer"] is True, "Expected PlayerManager.Multiplayer=true"
+        assert status["bothHaveDlc"] is True, "Expected bothHaveDlc=true immediately after Handshake"
 
         # 3. Trigger local achievement ("DefeatBoss") and verify CoopOnlineInterface intercepts it
         res = bridge_cmd("unlock_achievement DefeatBoss")
@@ -263,12 +264,15 @@ def main() -> int:
         assert edge.get("mapTetherAndBoatmanGuardVerified") is True, "Expected Map player position tether normalization and DLC Boatman disabler"
         assert edge.get("v132FixesVerified") is True, "Expected v1.3.2 DialogueSync, EquipMenuSync, ShopStateSync, MausoleumGhostSync, EnemySync, and Rich Diagnostic Logger"
         assert edge.get("v133FixesVerified") is True, "Expected v1.3.3 True LevelReadyGate, EntityDamageSync, BossEntitySync, BaronessMiniBossSync, and Manual Full Resync"
+        assert edge.get("v134FixesVerified") is True, "Expected v1.3.4 Guest Anti-Stutter, Out-of-Order Tick Filter, Per-Frame Velocity Interpolation, and Pre-Placed Enemy Protection"
 
         with open(LOG_FILE, "r", encoding="utf-8") as lf:
             log_text = lf.read()
-        assert "[CupheadCoopV1.3.3]" in log_text, "Expected [CupheadCoopV1.3.3] version tag in CupheadCoop.log"
-        assert "[CoopDiag] SceneLoaded:" in log_text, "Expected [CoopDiag] SceneLoaded rich diagnostic log entry in CupheadCoop.log"
+        assert "[CupheadCoopV1.3.4]" in log_text, "Expected [CupheadCoopV1.3.4] version tag in CupheadCoop.log"
+        assert "[CoopDiag] SceneLoaded: The Root Pack [raw=scene_level_veggies" in log_text, "Expected official boss/stage name in [CoopDiag] SceneLoaded log"
         assert "[CoopDiag] TriggerManualFullResync executed" in log_text, "Expected [CoopDiag] TriggerManualFullResync diagnostic entry in CupheadCoop.log"
+        assert "[UNITY Error]" not in log_text, f"Unexpected [UNITY Error] in CupheadCoop.log:\n{log_text}"
+        assert "[UNITY Exception]" not in log_text, f"Unexpected [UNITY Exception] in CupheadCoop.log:\n{log_text}"
 
         print("RESULT: PASS")
         return 0

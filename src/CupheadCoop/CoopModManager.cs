@@ -48,6 +48,15 @@ namespace CupheadCoop
         private bool _updateAvailable;
         private string _latestRemoteVersion = CoopProtocol.ModVersion;
 
+        // Cached IMGUI styles & Steam Persona names to prevent Unity 2017 Boehm GC allocations in OnGUI()
+        private GUIStyle _cachedRichLabelStyle;
+        private GUIStyle _cachedCenterLabelStyle;
+        private Vector2 _overlayScrollPos;
+        private string _cachedLocalPersonaName = string.Empty;
+        private string _cachedRemotePersonaName = string.Empty;
+        private ulong _cachedRemoteSteamIdULong;
+        private float _nextPersonaCacheRefreshTime;
+
         public static void EnsureCreated()
         {
             if (Instance != null)
@@ -843,13 +852,17 @@ namespace CupheadCoop
                 {
                     Vector3 origRemotePos = remotePlayer.transform.position;
                     GameObject dlgGo = new GameObject("TestDialoguePoint");
+                    dlgGo.SetActive(false);
                     dlgGo.transform.position = new Vector3(100f, 0f, 0f);
                     DialogueInteractionPoint dip = dlgGo.AddComponent<DialogueInteractionPoint>();
                     var allFlags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                    typeof(AbstractLevelInteractiveEntity).GetField("dialogueProperties", allFlags)
+                        .SetValue(dip, new AbstractUIInteractionDialogue.Properties());
                     dip.interactor = AbstractLevelInteractiveEntity.Interactor.Both;
                     typeof(DialogueInteractionPoint).GetField("conversationIsActive", allFlags).SetValue(dip, true);
                     typeof(DialogueInteractionPoint).GetField("playerOneDialoguePosition", allFlags).SetValue(dip, new Vector2(-40f, 0f));
                     typeof(DialogueInteractionPoint).GetField("playerTwoDialoguePosition", allFlags).SetValue(dip, new Vector2(45f, 0f));
+                    dlgGo.SetActive(true);
 
                     bool snapped = Sync.MonitorActiveDialoguesAndInteractions(true);
                     // Issue #1 & #5 (v1.3.2): playerOneDialoguePosition and playerTwoDialoguePosition are WORLD X coordinates (-40f / 45f), NOT offsets from dip.transform.position.x (100f)!
@@ -1090,8 +1103,134 @@ namespace CupheadCoop
                     && bossEntitySyncOk
                     && resyncVerified;
 
+                // 7. (v1.3.4): Guest Anti-Stutter, Out-of-Order UDP Tick Filter, Per-Frame Velocity Interpolation,
+                // O(k) Tag-Based Projectile Neutralization, and Pre-Placed Run & Gun Enemy Protection
+                bool outOfOrderTickFiltered = false;
+                bool smoothVelocityInterpOk = false;
+                if (remotePlayer != null)
+                {
+                    Vector3 savedRemotePos = remotePlayer.transform.position;
+                    remotePlayer.transform.position = new Vector3(-420f, -200f, savedRemotePos.z);
+
+                    // First packet (Tick 500 at X = -90, distance > 140) snaps immediately and records Tick 500
+                    PlayerStatePacket pkt500 = new PlayerStatePacket
+                    {
+                        Tick = 500,
+                        PlayerIdByte = (byte)Sync.GetRemotePlayerId(),
+                        PosX = -90f,
+                        PosY = -200f,
+                        VelX = 240f,
+                        VelY = 0f,
+                        LookX = 1,
+                        MoveX = 1,
+                        Flags = PlayerStateFlags.Grounded,
+                        Health = 3,
+                        HealthMax = 3,
+                        SuperMeter = 1f,
+                        CurrentWeaponId = (int)Weapon.level_weapon_peashot
+                    };
+                    Transport.InjectTestPayload(pkt500.Serialize());
+                    bool accepted500 = Mathf.Abs(remotePlayer.transform.position.x - (-90f)) < 1f;
+
+                    // Stale out-of-order packet (Tick 498 at X = -390) MUST be discarded without snapping backward!
+                    PlayerStatePacket pkt498Stale = pkt500;
+                    pkt498Stale.Tick = 498;
+                    pkt498Stale.PosX = -390f;
+                    Transport.InjectTestPayload(pkt498Stale.Serialize());
+                    outOfOrderTickFiltered = accepted500 && Mathf.Abs(remotePlayer.transform.position.x - (-90f)) < 1f;
+
+                    // In-order close packet (Tick 501 at X = -40, distance 50 <= 140) updates target without bursting,
+                    // and InterpolateRemoteEntitiesSmoothly() advances smoothly toward predicted target on Update()!
+                    PlayerStatePacket pkt501 = pkt500;
+                    pkt501.Tick = 501;
+                    pkt501.PosX = -40f;
+                    Transport.InjectTestPayload(pkt501.Serialize());
+                    float xBeforeUpdate = remotePlayer.transform.position.x;
+                    Sync.InterpolateRemoteEntitiesSmoothly();
+                    float xAfterUpdate = remotePlayer.transform.position.x;
+                    smoothVelocityInterpOk = Mathf.Abs(xBeforeUpdate - (-90f)) < 1f
+                        && xAfterUpdate > xBeforeUpdate
+                        && xAfterUpdate <= -20f;
+
+                    // Verify LevelHUD HealthMax (5 HP Twin Heart / Djimmi) & ScoringData.numTimesHit sync without clamping to 3!
+                    bool hudHealthMaxOk = true;
+                    if (remotePlayer.stats != null)
+                    {
+                        int origHp = remotePlayer.stats.Health;
+                        int origHits = Level.ScoringData != null ? Level.ScoringData.numTimesHit : 0;
+                        Sync.SetIgnoreRemoteDeathWindow(0f);
+
+                        PlayerStatePacket pktHp5 = pkt501;
+                        pktHp5.Tick = 502;
+                        pktHp5.Health = 5;
+                        pktHp5.HealthMax = 5;
+                        Transport.InjectTestPayload(pktHp5.Serialize());
+                        bool hp5Kept = (remotePlayer.stats.Health == 5 && remotePlayer.stats.HealthMax == 5);
+
+                        PlayerStatePacket pktHp4 = pktHp5;
+                        pktHp4.Tick = 503;
+                        pktHp4.Health = 4;
+                        Transport.InjectTestPayload(pktHp4.Serialize());
+                        bool hp4AndHitTracked = (remotePlayer.stats.Health == 4)
+                            && (Level.ScoringData == null || Level.ScoringData.numTimesHit == origHits + 1);
+
+                        if (Level.ScoringData != null) Level.ScoringData.numTimesHit = origHits;
+                        remotePlayer.stats.SetHealth(origHp > 0 ? origHp : 3);
+                        hudHealthMaxOk = hp5Kept && hp4AndHitTracked;
+                    }
+
+                    remotePlayer.transform.position = savedRemotePos;
+                    Sync.TriggerManualFullResync(false);
+                    smoothVelocityInterpOk = smoothVelocityInterpOk && hudHealthMaxOk;
+                }
+
+                bool preplacedEnemyProtected = !CoopSyncController.ShouldDestroyUnmatchedClientPlatformingEnemy("AcornMaker_ScenePlaced", 6.0f, false)
+                    && !CoopSyncController.ShouldDestroyUnmatchedClientPlatformingEnemy("Acorn(Clone)", 1.0f, false)
+                    && CoopSyncController.ShouldDestroyUnmatchedClientPlatformingEnemy("Acorn(Clone)", 2.5f, false);
+
+                GameObject testTagBullet = new GameObject("TestTaggedPlayerBullet");
+                testTagBullet.tag = "PlayerProjectile";
+                GameObject[] taggedBullets = GameObject.FindGameObjectsWithTag("PlayerProjectile");
+                bool tagBucketLookupOk = (taggedBullets != null && taggedBullets.Length >= 1);
+                DestroyImmediate(testTagBullet);
+
+                PlayerStatePacket roundTripSample = new PlayerStatePacket
+                {
+                    Tick = 777,
+                    PlayerIdByte = 1,
+                    PosX = -123.5f,
+                    PosY = 45.25f,
+                    VelX = 320f,
+                    VelY = -80f,
+                    LookX = -1,
+                    LookY = 1,
+                    MoveX = -1,
+                    MoveY = 0,
+                    Flags = PlayerStateFlags.Grounded | PlayerStateFlags.Shooting,
+                    Health = 2,
+                    HealthMax = 4,
+                    SuperMeter = 2.5f,
+                    CurrentWeaponId = (int)Weapon.level_weapon_spreadshot
+                };
+                byte[] rtBytes = roundTripSample.Serialize();
+                PlayerStatePacket rtDecoded = PlayerStatePacket.DeserializeFromBytes(rtBytes);
+                bool zeroAllocDecodeOk = (rtBytes.Length == PlayerStatePacket.WireSize)
+                    && rtDecoded.Tick == 777
+                    && rtDecoded.PlayerIdByte == 1
+                    && Mathf.Abs(rtDecoded.PosX - (-123.5f)) < 0.01f
+                    && Mathf.Abs(rtDecoded.VelX - 320f) < 0.01f
+                    && rtDecoded.LookX == -1
+                    && rtDecoded.Flags == (PlayerStateFlags.Grounded | PlayerStateFlags.Shooting)
+                    && rtDecoded.CurrentWeaponId == (int)Weapon.level_weapon_spreadshot;
+
+                bool v134FixesVerified = outOfOrderTickFiltered
+                    && smoothVelocityInterpOk
+                    && preplacedEnemyProtected
+                    && tagBucketLookupOk
+                    && zeroAllocDecodeOk;
+
                 return string.Format(
-                    "{{\"ok\":true,\"pauseLeaveProtected\":{0},\"loadoutSynced\":{1},\"inventorySynced\":{2},\"kdPacketValid\":{3},\"eventsValid\":{4},\"levelReadyGateVerified\":{5},\"pauseSyncVerified\":{6},\"sceneRequestVerified\":{7},\"worldSaveMirrorVerified\":{8},\"dlcAndVersionGuardVerified\":{9},\"coldLaunchInviteVerified\":{10},\"autoReconnectVerified\":{11},\"knockoutGateVerified\":{12},\"localizationVerified\":{13},\"updateCheckParserVerified\":{14},\"mapBridgeRefreshVerified\":{15},\"noDeadPlayerCloneVerified\":{16},\"remoteDamageGuardAndDeathSyncVerified\":{17},\"bossPatternRngSyncVerified\":{18},\"richPresenceVerified\":{19},\"copyLogVerified\":{20},\"npcDialogueAutoPosVerified\":{21},\"staleDeathRetryGuardVerified\":{22},\"v130PacketsVerified\":{23},\"mapTetherAndBoatmanGuardVerified\":{24},\"v132FixesVerified\":{25},\"v133FixesVerified\":{26}}}",
+                    "{{\"ok\":true,\"pauseLeaveProtected\":{0},\"loadoutSynced\":{1},\"inventorySynced\":{2},\"kdPacketValid\":{3},\"eventsValid\":{4},\"levelReadyGateVerified\":{5},\"pauseSyncVerified\":{6},\"sceneRequestVerified\":{7},\"worldSaveMirrorVerified\":{8},\"dlcAndVersionGuardVerified\":{9},\"coldLaunchInviteVerified\":{10},\"autoReconnectVerified\":{11},\"knockoutGateVerified\":{12},\"localizationVerified\":{13},\"updateCheckParserVerified\":{14},\"mapBridgeRefreshVerified\":{15},\"noDeadPlayerCloneVerified\":{16},\"remoteDamageGuardAndDeathSyncVerified\":{17},\"bossPatternRngSyncVerified\":{18},\"richPresenceVerified\":{19},\"copyLogVerified\":{20},\"npcDialogueAutoPosVerified\":{21},\"staleDeathRetryGuardVerified\":{22},\"v130PacketsVerified\":{23},\"mapTetherAndBoatmanGuardVerified\":{24},\"v132FixesVerified\":{25},\"v133FixesVerified\":{26},\"v134FixesVerified\":{27}}}",
                     pauseLeaveProtected ? "true" : "false",
                     loadoutSynced ? "true" : "false",
                     inventorySynced ? "true" : "false",
@@ -1118,7 +1257,8 @@ namespace CupheadCoop
                     v130PacketsVerified ? "true" : "false",
                     mapTetherAndBoatmanGuardVerified ? "true" : "false",
                     v132FixesVerified ? "true" : "false",
-                    v133FixesVerified ? "true" : "false");
+                    v133FixesVerified ? "true" : "false",
+                    v134FixesVerified ? "true" : "false");
             }
             catch (Exception ex)
             {
@@ -1382,16 +1522,21 @@ namespace CupheadCoop
 
         private string GetLocalPlayerDisplayName(bool pt)
         {
-            try
+            if (string.IsNullOrEmpty(_cachedLocalPersonaName) || Time.unscaledTime >= _nextPersonaCacheRefreshTime)
             {
-                if (CoopNetworkTransport.IsSteamInitialized())
+                try
                 {
-                    string name = Steamworks.SteamFriends.GetPersonaName();
-                    if (!string.IsNullOrEmpty(name))
-                        return name;
+                    if (CoopNetworkTransport.IsSteamInitialized())
+                    {
+                        string name = Steamworks.SteamFriends.GetPersonaName();
+                        if (!string.IsNullOrEmpty(name))
+                            _cachedLocalPersonaName = name;
+                    }
                 }
+                catch { }
             }
-            catch { }
+            if (!string.IsNullOrEmpty(_cachedLocalPersonaName))
+                return _cachedLocalPersonaName;
             return pt ? "Voce" : "You";
         }
 
@@ -1404,9 +1549,19 @@ namespace CupheadCoop
             {
                 if (Transport.UsingSteamP2P && Transport.RemoteSteamId.IsValid() && CoopNetworkTransport.IsSteamInitialized())
                 {
-                    string friendName = Steamworks.SteamFriends.GetFriendPersonaName(Transport.RemoteSteamId);
-                    if (!string.IsNullOrEmpty(friendName))
-                        return friendName;
+                    ulong remId = Transport.RemoteSteamId.m_SteamID;
+                    if (remId != _cachedRemoteSteamIdULong || string.IsNullOrEmpty(_cachedRemotePersonaName) || Time.unscaledTime >= _nextPersonaCacheRefreshTime)
+                    {
+                        string friendName = Steamworks.SteamFriends.GetFriendPersonaName(Transport.RemoteSteamId);
+                        if (!string.IsNullOrEmpty(friendName))
+                        {
+                            _cachedRemotePersonaName = friendName;
+                            _cachedRemoteSteamIdULong = remId;
+                        }
+                        _nextPersonaCacheRefreshTime = Time.unscaledTime + 2.0f;
+                    }
+                    if (!string.IsNullOrEmpty(_cachedRemotePersonaName) && remId == _cachedRemoteSteamIdULong)
+                        return _cachedRemotePersonaName;
                 }
             }
             catch { }
@@ -1457,20 +1612,34 @@ namespace CupheadCoop
                 : ("Cuphead Online Co-op v" + CoopProtocol.ModVersion + " + Steam Achievements (F9)");
 
             bool dlcLockedInSession = Transport.IsConnected && !Sync.BothPlayersHaveDlc;
-            int boxHeight = (_updateAvailable ? 485 : 445) + (dlcLockedInSession ? 22 : 0);
-            GUI.Box(new Rect(12, 12, 435, boxHeight), title);
+            bool hasDlcWarn = !string.IsNullOrEmpty(Sync.LastDlcWarning);
+            bool hasVerErr = !string.IsNullOrEmpty(Sync.LastVersionMismatchError);
+            int contentHeight = 462
+                + (_updateAvailable ? 48 : 0)
+                + (dlcLockedInSession ? 38 : 0)
+                + (hasDlcWarn ? 38 : 0)
+                + (hasVerErr ? 42 : 0);
+            int maxScreenBoxHeight = Mathf.Max(260, Screen.height - 24);
+            bool needsScroll = contentHeight > maxScreenBoxHeight;
+            int boxHeight = needsScroll ? maxScreenBoxHeight : contentHeight;
+            const int boxWidth = 450;
+            GUI.Box(new Rect(12, 12, boxWidth, boxHeight), title);
 
             // Language toggle pill in the top-right corner of the box (wider so "Idioma: Auto (PT)" never clips)
             string langBtnLabel = _languageMode == 0
                 ? (pt ? "Idioma: Auto (PT)" : "Lang: Auto (EN)")
                 : (pt ? "Idioma: PT" : "Lang: EN");
-            if (GUI.Button(new Rect(324, 34, 118, 20), langBtnLabel))
+            if (GUI.Button(new Rect(12 + boxWidth - 126, 34, 118, 20), langBtnLabel))
             {
                 _languageMode = (_languageMode + 1) % 3;
                 UpdateSteamRichPresence(true);
             }
 
-            GUILayout.BeginArea(new Rect(22, 38, 415, boxHeight - 32));
+            GUILayout.BeginArea(new Rect(22, 38, boxWidth - 20, boxHeight - 32));
+            if (needsScroll)
+            {
+                _overlayScrollPos = GUILayout.BeginScrollView(_overlayScrollPos, GUILayout.Width(boxWidth - 20), GUILayout.Height(boxHeight - 34));
+            }
             bool steamReady = CoopNetworkTransport.IsSteamInitialized();
             GUILayout.Label("Steam API: " + (steamReady
                 ? (pt ? "CONECTADA (Pronto)" : "CONNECTED (Ready)")
@@ -1488,7 +1657,15 @@ namespace CupheadCoop
                 pt ? "Papel: {0} | Conectado: {1} | Ping: {2:F0} ms" : "Role: {0} | Connected: {1} | Ping: {2:F0} ms",
                 roleLabel, connLabel, Transport.LastRttMs));
 
-            GUIStyle richLabelStyle = new GUIStyle(GUI.skin.label) { richText = true };
+            if (_cachedRichLabelStyle == null)
+            {
+                _cachedRichLabelStyle = new GUIStyle(GUI.skin.label) { richText = true };
+            }
+            if (_cachedCenterLabelStyle == null)
+            {
+                _cachedCenterLabelStyle = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter };
+            }
+            GUIStyle richLabelStyle = _cachedRichLabelStyle;
             string dlcStatus;
             if (!Transport.IsConnected)
             {
@@ -1614,7 +1791,7 @@ namespace CupheadCoop
                     hostLine = Transport.IsConnected
                         ? string.Format("  [Host] {0} - {1} ms", remoteName, pingMs)
                         : ("  [Host] " + remoteName);
-                    p2Line = string.Format(pt ? "  [Player 2] {0} (Voce) - {1} ms" : "  [Player 2] {0} (You) - {1} ms", localName, pingMs);
+                    p2Line = string.Format(pt ? "  [Player 2] {0} (Voce) - 0 ms" : "  [Player 2] {0} (You) - 0 ms", localName);
                 }
                 GUILayout.Label(pt ? "Jogadores na Sessao:" : "Players in Session:");
                 GUILayout.Label(hostLine);
@@ -1678,11 +1855,10 @@ namespace CupheadCoop
             // Optional Dual Download Row when a new update is available
             if (_updateAvailable)
             {
-                GUIStyle updStyle = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter };
                 string updNotice = pt
                     ? ("Nova versao v" + _latestRemoteVersion + " disponivel! Escolha onde baixar:")
                     : ("New version v" + _latestRemoteVersion + " available! Choose download:");
-                GUILayout.Label(updNotice, updStyle);
+                GUILayout.Label(updNotice, _cachedCenterLabelStyle);
 
                 GUILayout.BeginHorizontal();
                 if (GUILayout.Button(pt ? "Baixar no GitHub" : "Download on GitHub"))
@@ -1698,13 +1874,12 @@ namespace CupheadCoop
 
             // Bottom Row of Footer: Centered Version status + Copy Log to Clipboard with Instant Feedback
             GUILayout.BeginHorizontal();
-            GUIStyle verStyle = new GUIStyle(GUI.skin.label) { alignment = TextAnchor.MiddleCenter };
             string verLabel = _updateAvailable
                 ? ("v" + CoopProtocol.ModVersion + " -> v" + _latestRemoteVersion)
                 : (_updateCheckCompleted
                     ? (pt ? ("v" + CoopProtocol.ModVersion + " (Atualizado)") : ("v" + CoopProtocol.ModVersion + " (Up to date)"))
                     : ("v" + CoopProtocol.ModVersion));
-            GUILayout.Label(verLabel, verStyle, GUILayout.Width(185), GUILayout.Height(22));
+            GUILayout.Label(verLabel, _cachedCenterLabelStyle, GUILayout.Width(185), GUILayout.Height(22));
 
             bool showCopied = Time.unscaledTime < _logCopiedFeedbackUntil;
             string copyLogLabel = showCopied
@@ -1716,6 +1891,10 @@ namespace CupheadCoop
             }
             GUILayout.EndHorizontal();
 
+            if (needsScroll)
+            {
+                GUILayout.EndScrollView();
+            }
             GUILayout.EndArea();
         }
 

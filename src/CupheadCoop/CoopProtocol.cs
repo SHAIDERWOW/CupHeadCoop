@@ -176,29 +176,63 @@ namespace CupheadCoop
         public float SuperMeter;
         public int CurrentWeaponId;
 
+        public const int WireSize = 38;
+
+        [ThreadStatic]
+        private static MemoryStream _sharedStream;
+        [ThreadStatic]
+        private static BinaryWriter _sharedWriter;
+
         public byte[] Serialize()
         {
-            using (MemoryStream ms = new MemoryStream(48))
-            using (BinaryWriter bw = new BinaryWriter(ms))
+            if (_sharedStream == null || _sharedWriter == null)
             {
-                bw.Write((byte)PacketType.PlayerState);
-                bw.Write(Tick);
-                bw.Write(PlayerIdByte);
-                bw.Write(PosX);
-                bw.Write(PosY);
-                bw.Write(VelX);
-                bw.Write(VelY);
-                bw.Write(LookX);
-                bw.Write(LookY);
-                bw.Write(MoveX);
-                bw.Write(MoveY);
-                bw.Write((ushort)Flags);
-                bw.Write(Health);
-                bw.Write(HealthMax);
-                bw.Write(SuperMeter);
-                bw.Write(CurrentWeaponId);
-                return ms.ToArray();
+                _sharedStream = new MemoryStream(48);
+                _sharedWriter = new BinaryWriter(_sharedStream);
             }
+            _sharedStream.Position = 0;
+            _sharedWriter.Write((byte)PacketType.PlayerState);
+            _sharedWriter.Write(Tick);
+            _sharedWriter.Write(PlayerIdByte);
+            _sharedWriter.Write(PosX);
+            _sharedWriter.Write(PosY);
+            _sharedWriter.Write(VelX);
+            _sharedWriter.Write(VelY);
+            _sharedWriter.Write(LookX);
+            _sharedWriter.Write(LookY);
+            _sharedWriter.Write(MoveX);
+            _sharedWriter.Write(MoveY);
+            _sharedWriter.Write((ushort)Flags);
+            _sharedWriter.Write(Health);
+            _sharedWriter.Write(HealthMax);
+            _sharedWriter.Write(SuperMeter);
+            _sharedWriter.Write(CurrentWeaponId);
+
+            int len = (int)_sharedStream.Position;
+            byte[] result = new byte[len];
+            Buffer.BlockCopy(_sharedStream.GetBuffer(), 0, result, 0, len);
+            return result;
+        }
+
+        public static PlayerStatePacket DeserializeFromBytes(byte[] data)
+        {
+            PlayerStatePacket pkt = new PlayerStatePacket();
+            pkt.Tick = BitConverter.ToUInt32(data, 1);
+            pkt.PlayerIdByte = data[5];
+            pkt.PosX = BitConverter.ToSingle(data, 6);
+            pkt.PosY = BitConverter.ToSingle(data, 10);
+            pkt.VelX = BitConverter.ToSingle(data, 14);
+            pkt.VelY = BitConverter.ToSingle(data, 18);
+            pkt.LookX = (sbyte)data[22];
+            pkt.LookY = (sbyte)data[23];
+            pkt.MoveX = (sbyte)data[24];
+            pkt.MoveY = (sbyte)data[25];
+            pkt.Flags = (PlayerStateFlags)BitConverter.ToUInt16(data, 26);
+            pkt.Health = data[28];
+            pkt.HealthMax = data[29];
+            pkt.SuperMeter = BitConverter.ToSingle(data, 30);
+            pkt.CurrentWeaponId = BitConverter.ToInt32(data, 34);
+            return pkt;
         }
 
         public static PlayerStatePacket Deserialize(BinaryReader br)
@@ -226,7 +260,7 @@ namespace CupheadCoop
     public static class CoopProtocol
     {
         public const uint ProtocolVersion = 2;
-        public const string ModVersion = "1.3.3";
+        public const string ModVersion = "1.3.4";
 
         public static byte[] BuildHandshake(
             uint epoch,
