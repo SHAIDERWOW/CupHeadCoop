@@ -1,4 +1,4 @@
-# CupheadCoop — Native Online Co-op + Steam Achievements Mod
+# CupheadCoop - Native Online Co-op + Steam Achievements Mod
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Steam%20(PC)-orange.svg)](https://store.steampowered.com/app/268910/Cuphead/)
@@ -16,7 +16,7 @@
 
 - **🏆 Full Steam Achievements & Stats Sync (`CoopOnlineInterface`):**
   - All 42 Steam Achievements (Base Game + DLC) unlock for **both Host and Client** in real-time.
-  - Beat a boss as Ms. Chalice, buy items in Porkrind's Emporium, or defeat secret bosses — achievements and progression mirror to both players' Steam accounts!
+  - Beat a boss as Ms. Chalice, buy items in Porkrind's Emporium, or defeat secret bosses - achievements and progression mirror to both players' Steam accounts!
 - **⚡ 0ms Input Latency (Local Authority):**
   - Unlike Steam Remote Play Together (which streams compressed video with high input lag), both players run Cuphead locally on their own PCs. Your jumps, parries, dashes, and shots respond instantly (0ms latency).
 - **🌐 Built-in Steam P2P (No Port Forwarding):**
@@ -27,7 +27,8 @@
   - **Session Player List & Instant Copy Feedback:** Shows connected players' Steam names, roles (`[Host]` / `[Player 2]`), and real-time ping (`ms`) in the `F9` overlay, plus 1-click **"Copy Code [F6]"** (`✔ Code Copied!`) and **"Copy Log (CupheadCoop.log)"** (`✔ Log Copied!`) buttons and standardized **GitHub (Feedback & Bugs)** & **Nexus Mods (Feedback & Bugs)** links.
   - Silent, non-intrusive background check informs you when a new mod release is available with direct **[Download on GitHub]** and **[Download on Nexus Mods]** buttons.
 - **🔄 Complete Gameplay Synchronization:**
-  - **Symmetric Level-Start Barrier (`LevelReadyGate`):** If one player's PC loads a boss stage faster than the other, the fight waits until both players finish loading so both timelines start on the exact same millisecond.
+  - **Symmetric Level-Start Barrier (`LevelReadyGate`):** Freezes both `CupheadTime` and `Time.timeScale` until both players finish loading so `"Ready? WALLOP!"` and frame 0 of the fight start at the exact same instant.
+  - **Manual Full Match Resync (`F9` Overlay):** Clicking **"Resync Match / Force Player 2"** (`✔ Match Resynced!`) from either Host or Client immediately resynchronizes active scenes, World Map progress, boss entities/HP/phases, active enemies, and player states mid-session.
   - **Shared Visual Pause Menu (`PauseSync`):** Pausing or unpausing during a level or on the World Map opens and closes the visual pause menu on both players' screens simultaneously.
   - **World Map Boss Title Card & Difficulty Selection Sync (`MapLevelSelectSync`):** When either player interacts with a level on the World Map, both players see the boss title card and watch the difficulty cursor (`Simple` / `Regular` / `Expert`) move in real time (without UI flashing when canceling).
   - **World Map Equip Menu Sync (`EquipMenuSync`):** Opening the Equip Menu opens it for both players, displays Player 2's unlocked and selected abilities (`MapEquipUICardFront.Refresh`), mirrors card flips and cursors in real time, waits for both to confirm, and refreshes the DLC boatman after Mausoleum I.
@@ -37,6 +38,7 @@
   - **Run-n-Gun, Airplane & Boss Summon Enemy Sync (`EnemySync` & `SpawnerTriggerSync`):** Synchronizes enemy spawner triggers, enemy/minion positions, HP, deaths, and Client-to-Host damage reports (including homing carrots in The Root Pack), plus full Airplane basic shot / Retry synchronization.
   - **Two-Way Scene & Retry Controls (`SceneRequestSync`):** Either player (Host or Client) can trigger Retry/Restart (with stale-death packet filtering & invisible spirit self-healing), Return to Map, or enter a stage from the World Map. Returning to the Main Menu automatically closes the lobby cleanly and halts any residual movement.
   - **In-Memory World Map & Dialoguer Mirror (`WorldSaveMirror`):** Mirrors the Host's World Map state (bridges, boss completion flags, NPC dialogues via `Dialoguer`) in the Client's RAM while protecting the Client's personal local save files on disk from being overwritten.
+  - **Universal Shooter-Authoritative Damage & Boss Entity Sync (`EntityDamageSync` & `BossEntitySync`):** Both Player 1 and Player 2 deal 100% real, zero-latency damage on their own screens (even if the partner is dead or AFK), replicated across all `DamageReceiver` targets (including multi-entity/sub-boss fights like The Root Pack Potato/Onion/Carrot, Baroness Von Bon Bon mini-bosses, Dr. Kahl's Robot parts, Run-n-Gun, and Airplane enemies), alongside 20 Hz Host-authoritative boss position, facing, sub-HP, and deterministic pattern array synchronization.
   - **Bosses, Properties & Knockout Gate:** Synchronizes boss `AbstractLevelProperties` HP, timeline progress, phase transitions, deterministic RNG seeds, and a synchronized `KNOCKOUT!` gate (`LevelOutcomeSync`).
   - **Run & Gun Stages:** Coins (`LevelCoin`) collected by either player are awarded to both (`5/5`).
   - **King Dice Casino:** Board marker position, bonus hearts (`HEART_INDEXES`), and dice parry rolls (`DicePalaceMainLevelDice`) are strictly synced.
@@ -58,7 +60,7 @@
 
 > **Note:** Both you and your friend must have a legitimate copy of Cuphead on Steam.
 
-1. Download the latest `CupheadCoop-v1.3.2.zip` from the [Releases](https://github.com/SHAIDERWOW/CupHeadCoop/releases) page (or from [Nexus Mods](https://www.nexusmods.com/cuphead/mods/219)).
+1. Download the latest `CupheadCoop-v1.3.3.zip` from the [Releases](https://github.com/SHAIDERWOW/CupHeadCoop/releases) page (or from [Nexus Mods](https://www.nexusmods.com/cuphead/mods/219)).
 2. Extract the contents of the `.zip` directly into your Cuphead game folder:
    - Default Steam path: `C:\Program Files (x86)\Steam\steamapps\common\Cuphead\`
 3. Verify that the following files are present in the folder next to `Cuphead.exe`:
@@ -75,7 +77,7 @@
 2. Press **`F9`** on the Title Screen or World Map to open the in-game **CupheadCoop Overlay**:
    - The overlay shows your Steam API connection, ping, role, and lobby options.
 
-### Option A: Steam Friend Lobby (Recommended — Easiest)
+### Option A: Steam Friend Lobby (Recommended - Easiest)
 - **Host:** Press **`F5`** (or click **"1. CRIAR SALA STEAM - Host"**). Then press **`F6`** to copy the lobby code or click **"Convidar na Steam"** to invite your friend directly through the Steam Overlay.
 - **Client:** Copy the lobby code your friend sent you, press **`F6`** (or click **"Colar+Entrar"**) in the `F9` menu.
 - **Ready!** Load into any save file. Player 2 spawns automatically as Mugman / Ms. Chalice!

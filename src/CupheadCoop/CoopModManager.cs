@@ -35,12 +35,13 @@ namespace CupheadCoop
         // 0 = Auto (Follow Cuphead's Localization.language), 1 = Forced PT-BR, 2 = Forced EN
         private int _languageMode;
 
-        // Dynamic Steam Rich Presence & Copy Feedback state (v1.2.0 / v1.3.0)
+        // Dynamic Steam Rich Presence & Copy Feedback state (v1.2.0 / v1.3.0 / v1.3.3)
         private bool _richPresenceEnabled = true;
         private string _lastAppliedRichPresence = string.Empty;
         private float _richPresenceTimer;
         private float _logCopiedFeedbackUntil;
         private float _codeCopiedFeedbackUntil;
+        private float _resyncFeedbackUntil;
 
         // Asynchronous GitHub Update Checker state
         private bool _updateCheckCompleted;
@@ -602,12 +603,18 @@ namespace CupheadCoop
                 // NEW v1.1.0 VERIFICATIONS (All 8 Improvements + Localization + Update Check)
                 // =========================================================================
 
-                // Improvement #1: LevelReadyGate (Symmetric Level-Start Barrier)
+                // Improvement #1: LevelReadyGate (Symmetric Level-Start Barrier + v1.3.3 Time.timeScale & CupheadTime freeze)
                 Sync.BeginLevelReadyGate((int)Levels.Veggies);
-                bool gatePaused = Sync.IsWaitingAtLevelReadyGate && PauseManager.state == PauseManager.State.Paused;
+                bool gatePaused = Sync.IsWaitingAtLevelReadyGate
+                    && PauseManager.state == PauseManager.State.Paused
+                    && CupheadTime.GlobalSpeed == 0f
+                    && Time.timeScale == 0f;
                 byte[] readyPkt = CoopProtocol.BuildLevelEvent(LevelEventType.LevelReady, (byte)PlayerId.PlayerTwo, 1f, 0f, (int)Levels.Veggies);
                 Transport.InjectTestPayload(readyPkt);
-                bool gateReleased = !Sync.IsWaitingAtLevelReadyGate && PauseManager.state != PauseManager.State.Paused;
+                bool gateReleased = !Sync.IsWaitingAtLevelReadyGate
+                    && PauseManager.state != PauseManager.State.Paused
+                    && Time.timeScale == 1f
+                    && CupheadTime.GlobalSpeed > 0f;
                 bool levelReadyGateVerified = gatePaused && gateReleased;
 
                 // Improvement #2: PauseSync (Shared In-Level Pause Across Both PCs)
@@ -947,8 +954,144 @@ namespace CupheadCoop
                     && enemySyncPkt != null && enemySyncPkt[0] == (byte)PacketType.EnemySync
                     && !string.IsNullOrEmpty(diagCtx) && diagCtx.Contains("Inkwell Isle I");
 
+                // 6. (v1.3.3): Universal EntityDamageSync (Shooter-Authoritative for P1 & P2), BossEntitySync (Sub-HP & Transform),
+                // BaronessMiniBossSync, Normalized Boss Pattern Arrays, and Manual Full Resync
+                bool entityDamageVerified = false;
+                GameObject testEnemyGo = new GameObject("TestEnemyDamageReceiverObj");
+                testEnemyGo.transform.position = new Vector3(140f, -80f, 0f);
+                DamageReceiver testDr = testEnemyGo.AddComponent<DamageReceiver>();
+                testDr.type = DamageReceiver.Type.Enemy;
+                testDr.enabled = true;
+                float capturedDamageTotal = 0f;
+                testDr.OnDamageTaken += delegate(DamageDealer.DamageInfo di)
+                {
+                    if (di != null) capturedDamageTotal += di.damage;
+                };
+                Sync.FlushPendingOutboundEntityDamage();
+                Sync.HookEnemyDamageReceivers();
+                testDr.TakeDamage(new DamageDealer.DamageInfo(12.5f, DamageDealer.Direction.Neutral, new Vector2(140f, -80f), DamageDealer.DamageSource.Neutral));
+                int outboundFlushed = Sync.FlushPendingOutboundEntityDamage();
+
+                int beforeAppliedDmg = Sync.EntityDamagePacketsAppliedCount;
+                int drTypeHash = 23;
+                string drTypeName = testDr.GetType().Name;
+                unchecked
+                {
+                    for (int k = 0; k < drTypeName.Length; k++) drTypeHash = drTypeHash * 31 + drTypeName[k];
+                }
+                EntityDamageEntry[] remoteHits = new EntityDamageEntry[]
+                {
+                    new EntityDamageEntry
+                    {
+                        TypeHash = drTypeHash,
+                        InstanceOrder = 0,
+                        DamageSourceByte = (byte)DamageDealer.DamageSource.Neutral,
+                        Damage = 17.5f,
+                        PosX = 140f,
+                        PosY = -80f
+                    }
+                };
+                byte[] remoteDmgPkt = CoopProtocol.BuildEntityDamageSync((byte)PlayerId.PlayerTwo, remoteHits, 1);
+                Transport.InjectTestPayload(remoteDmgPkt);
+                int echoCheck = Sync.FlushPendingOutboundEntityDamage();
+                DestroyImmediate(testEnemyGo);
+
+                entityDamageVerified = (outboundFlushed >= 1)
+                    && (Sync.EntityDamagePacketsAppliedCount == beforeAppliedDmg + 1)
+                    && Mathf.Abs(capturedDamageTotal - 30.0f) < 0.05f
+                    && (echoCheck == 0);
+
+                // Verify BaronessMiniBossSync deterministic mini-boss selection sync
+                int packedBaroness = 3 | (2 << 4) | (4 << 8) | (5 << 12);
+                byte[] baronessPkt = CoopProtocol.BuildLevelEvent(LevelEventType.BaronessMiniBossSync, (byte)PlayerId.PlayerOne, 0f, 0f, packedBaroness);
+                Transport.InjectTestPayload(baronessPkt);
+                bool baronessSyncOk = BaronessLevel.PICKED_BOSSES != null
+                    && BaronessLevel.PICKED_BOSSES.Count == 3
+                    && BaronessLevel.PICKED_BOSSES[0] == "2"
+                    && BaronessLevel.PICKED_BOSSES[1] == "4"
+                    && BaronessLevel.PICKED_BOSSES[2] == "5";
+
+                // Verify BossEntitySync live against VeggiesLevelPotato (if active in scene_level_veggies) and packet wire format
+                bool bossEntitySyncOk = false;
+                VeggiesLevelPotato livePotato = FindObjectOfType<VeggiesLevelPotato>();
+                if (livePotato != null)
+                {
+                    Vector3 origPotatoPos = livePotato.transform.position;
+                    float origPotatoHp;
+                    CoopSyncController.TryReadEntitySubHp(livePotato, out origPotatoHp);
+                    int pHash = 23;
+                    string pName = livePotato.GetType().Name;
+                    unchecked
+                    {
+                        for (int k = 0; k < pName.Length; k++) pHash = pHash * 31 + pName[k];
+                    }
+                    int beforeBossSnap = Sync.BossEntitySnapshotsAppliedCount;
+                    BossEntitySyncEntry[] bossEntries = new BossEntitySyncEntry[]
+                    {
+                        new BossEntitySyncEntry
+                        {
+                            EntityKey = livePotato.GetInstanceID(),
+                            TypeHash = pHash,
+                            PosX = origPotatoPos.x + 300f,
+                            PosY = origPotatoPos.y,
+                            ScaleX = livePotato.transform.localScale.x,
+                            SubHp = 222f,
+                            AnimStateHash = 0,
+                            StateByte = 0,
+                            Flags = 4 // HasSubHp
+                        }
+                    };
+                    byte[] bossPkt = CoopProtocol.BuildBossEntitySync(100, bossEntries, 1);
+                    Transport.InjectTestPayload(bossPkt);
+                    float syncedPotatoHp;
+                    CoopSyncController.TryReadEntitySubHp(livePotato, out syncedPotatoHp);
+
+                    // Anti-double-damage regression check: a small 4 HP periodic snapshot delta (< 25f) must NOT overwrite in-flight EntityDamageSync
+                    bossEntries[0].SubHp = 218f;
+                    Transport.InjectTestPayload(CoopProtocol.BuildBossEntitySync(101, bossEntries, 1));
+                    float afterSmallDeltaHp;
+                    CoopSyncController.TryReadEntitySubHp(livePotato, out afterSmallDeltaHp);
+
+                    // Forced resync (tick = uint.MaxValue) MUST reconcile exact SubHp even for small deltas
+                    bossEntries[0].SubHp = 215f;
+                    Transport.InjectTestPayload(CoopProtocol.BuildBossEntitySync(uint.MaxValue, bossEntries, 1));
+                    float afterForcedResyncHp;
+                    CoopSyncController.TryReadEntitySubHp(livePotato, out afterForcedResyncHp);
+
+                    bossEntitySyncOk = (Sync.BossEntitySnapshotsAppliedCount == beforeBossSnap + 3)
+                        && Mathf.Abs(livePotato.transform.position.x - (origPotatoPos.x + 300f)) < 1f
+                        && Mathf.Abs(syncedPotatoHp - 222f) < 0.5f
+                        && Mathf.Abs(afterSmallDeltaHp - 222f) < 0.5f
+                        && Mathf.Abs(afterForcedResyncHp - 215f) < 0.5f;
+
+                    livePotato.transform.position = origPotatoPos;
+                    if (origPotatoHp > 0f)
+                        CoopSyncController.TryWriteEntitySubHp(livePotato, origPotatoHp);
+                }
+                else
+                {
+                    BossEntitySyncEntry[] bossEntries = new BossEntitySyncEntry[]
+                    {
+                        new BossEntitySyncEntry { EntityKey = 1, TypeHash = 999, PosX = 10f, PosY = 20f, ScaleX = 1f, SubHp = 150f, Flags = 4 }
+                    };
+                    byte[] bossPkt = CoopProtocol.BuildBossEntitySync(100, bossEntries, 1);
+                    bossEntitySyncOk = bossPkt != null && bossPkt[0] == (byte)PacketType.BossEntitySync && bossPkt.Length >= 36;
+                }
+
+                // Verify Manual Full Resync & FullResyncRequest packet
+                int beforeResyncCount = Sync.ManualResyncCount;
+                byte[] resyncReqPkt = CoopProtocol.BuildFullResyncRequest((byte)PlayerId.PlayerTwo, (int)Levels.Veggies);
+                Transport.InjectTestPayload(resyncReqPkt);
+                bool resyncVerified = (Sync.ManualResyncCount == beforeResyncCount + 1);
+
+                bool v133FixesVerified = levelReadyGateVerified
+                    && entityDamageVerified
+                    && baronessSyncOk
+                    && bossEntitySyncOk
+                    && resyncVerified;
+
                 return string.Format(
-                    "{{\"ok\":true,\"pauseLeaveProtected\":{0},\"loadoutSynced\":{1},\"inventorySynced\":{2},\"kdPacketValid\":{3},\"eventsValid\":{4},\"levelReadyGateVerified\":{5},\"pauseSyncVerified\":{6},\"sceneRequestVerified\":{7},\"worldSaveMirrorVerified\":{8},\"dlcAndVersionGuardVerified\":{9},\"coldLaunchInviteVerified\":{10},\"autoReconnectVerified\":{11},\"knockoutGateVerified\":{12},\"localizationVerified\":{13},\"updateCheckParserVerified\":{14},\"mapBridgeRefreshVerified\":{15},\"noDeadPlayerCloneVerified\":{16},\"remoteDamageGuardAndDeathSyncVerified\":{17},\"bossPatternRngSyncVerified\":{18},\"richPresenceVerified\":{19},\"copyLogVerified\":{20},\"npcDialogueAutoPosVerified\":{21},\"staleDeathRetryGuardVerified\":{22},\"v130PacketsVerified\":{23},\"mapTetherAndBoatmanGuardVerified\":{24},\"v132FixesVerified\":{25}}}",
+                    "{{\"ok\":true,\"pauseLeaveProtected\":{0},\"loadoutSynced\":{1},\"inventorySynced\":{2},\"kdPacketValid\":{3},\"eventsValid\":{4},\"levelReadyGateVerified\":{5},\"pauseSyncVerified\":{6},\"sceneRequestVerified\":{7},\"worldSaveMirrorVerified\":{8},\"dlcAndVersionGuardVerified\":{9},\"coldLaunchInviteVerified\":{10},\"autoReconnectVerified\":{11},\"knockoutGateVerified\":{12},\"localizationVerified\":{13},\"updateCheckParserVerified\":{14},\"mapBridgeRefreshVerified\":{15},\"noDeadPlayerCloneVerified\":{16},\"remoteDamageGuardAndDeathSyncVerified\":{17},\"bossPatternRngSyncVerified\":{18},\"richPresenceVerified\":{19},\"copyLogVerified\":{20},\"npcDialogueAutoPosVerified\":{21},\"staleDeathRetryGuardVerified\":{22},\"v130PacketsVerified\":{23},\"mapTetherAndBoatmanGuardVerified\":{24},\"v132FixesVerified\":{25},\"v133FixesVerified\":{26}}}",
                     pauseLeaveProtected ? "true" : "false",
                     loadoutSynced ? "true" : "false",
                     inventorySynced ? "true" : "false",
@@ -974,7 +1117,8 @@ namespace CupheadCoop
                     staleDeathRetryGuardVerified ? "true" : "false",
                     v130PacketsVerified ? "true" : "false",
                     mapTetherAndBoatmanGuardVerified ? "true" : "false",
-                    v132FixesVerified ? "true" : "false");
+                    v132FixesVerified ? "true" : "false",
+                    v133FixesVerified ? "true" : "false");
             }
             catch (Exception ex)
             {
@@ -1499,12 +1643,13 @@ namespace CupheadCoop
                     GUILayout.EndHorizontal();
                 }
 
-                if (GUILayout.Button(pt
-                    ? "Sincronizar / Forcar Entrada do Player 2"
-                    : "Sync / Force Player 2 Spawn"))
+                string resyncBtnLabel = (Time.unscaledTime < _resyncFeedbackUntil)
+                    ? (pt ? "✔ Partida Ressincronizada!" : "✔ Match Resynced!")
+                    : (pt ? "Ressincronizar Partida / Forcar Player 2" : "Resync Match / Force Player 2");
+                if (GUILayout.Button(resyncBtnLabel))
                 {
-                    Sync.ForceMultiplayerPlayerTwoJoined();
-                    Sync.ConfigureLocalAndRemoteInputs();
+                    Sync.TriggerManualFullResync(false);
+                    _resyncFeedbackUntil = Time.unscaledTime + 2.5f;
                 }
 
                 if (GUILayout.Button(pt
@@ -1572,6 +1717,19 @@ namespace CupheadCoop
             GUILayout.EndHorizontal();
 
             GUILayout.EndArea();
+        }
+
+        private void OnApplicationQuit()
+        {
+            try
+            {
+                Time.timeScale = 1f;
+                if (Transport != null && (Transport.IsConnected || Transport.Role != CoopRole.None))
+                {
+                    Transport.Disconnect();
+                }
+            }
+            catch { }
         }
 
         private void OnDestroy()

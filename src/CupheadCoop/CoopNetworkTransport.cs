@@ -492,6 +492,8 @@ namespace CupheadCoop
                     if (Role == CoopRole.Host && (RemoteUdpEndPoint == null || !RemoteUdpEndPoint.Equals(sender)))
                     {
                         RemoteUdpEndPoint = sender;
+                        _receivedReliableSeqs.Clear();
+                        _pendingReliables.Clear();
                         if (!IsConnected)
                         {
                             IsConnected = true;

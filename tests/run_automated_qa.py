@@ -80,10 +80,10 @@ def bridge_cmd(cmd: str, timeout: float = 5.0) -> dict:
 
 
 def build_handshake_payload(epoch: int = 1, rng_seed: int = 424242) -> bytes:
-    # PacketType.Handshake = 1, ProtocolVersion = 2, epoch, rng_seed, pWep, sWep, super, charm, hasDlc=1, stage=0 (Hello), version="1.2.0"
+    # PacketType.Handshake = 1, ProtocolVersion = 2, epoch, rng_seed, pWep, sWep, super, charm, hasDlc=1, stage=0 (Hello), version="1.3.3"
     return (
         struct.pack("<BIIiiiiiBB", 1, 2, epoch, rng_seed, 1456773641, 0, 1456815409, 1522153206, 1, 0)
-        + b"\x051.2.0"
+        + b"\x051.3.3"
     )
 
 
@@ -170,7 +170,7 @@ def main() -> int:
             print("FAIL: Timed out waiting for in-game CupheadCoop Bridge")
             return 1
 
-        print(f"[QA] Step 1 PASS — In-game bridge online: {json.dumps(status)}")
+        print(f"[QA] Step 1 PASS - In-game bridge online: {json.dumps(status)}")
         assert status["role"] == "Host", f"Expected role=Host, got {status['role']}"
 
         # 2. Inject Co-op Peer Handshake packet and verify Multiplayer activation
@@ -179,7 +179,7 @@ def main() -> int:
         assert res.get("ok") is True
 
         status = bridge_cmd("status")
-        print(f"[QA] Step 2 PASS — Status after Peer Handshake: {json.dumps(status)}")
+        print(f"[QA] Step 2 PASS - Status after Peer Handshake: {json.dumps(status)}")
         assert status["connected"] is True, "Expected connected=true after peer Handshake"
         assert status["multiplayer"] is True, "Expected PlayerManager.Multiplayer=true"
 
@@ -187,7 +187,7 @@ def main() -> int:
         res = bridge_cmd("unlock_achievement DefeatBoss")
         assert res.get("ok") is True
         status = bridge_cmd("status")
-        print(f"[QA] Step 3 PASS — Local achievement intercepted: {json.dumps(status)}")
+        print(f"[QA] Step 3 PASS - Local achievement intercepted: {json.dumps(status)}")
         assert status["lastAchievement"] == "DefeatBoss"
         assert status["achievementsSynced"] == 1
 
@@ -197,11 +197,11 @@ def main() -> int:
         assert res.get("ok") is True
 
         status = bridge_cmd("status")
-        print(f"[QA] Step 4 PASS — Remote partner achievement synced locally: {json.dumps(status)}")
+        print(f"[QA] Step 4 PASS - Remote partner achievement synced locally: {json.dumps(status)}")
         assert status["lastAchievement"] == "DefeatSaltbaker"
         assert status["achievementsSynced"] == 2
 
-        # 5. Load Boss Level ("Veggies" — The Root Pack) in Multiplayer Co-op and verify both players spawn
+        # 5. Load Boss Level ("Veggies" - The Root Pack) in Multiplayer Co-op and verify both players spawn
         res = bridge_cmd("load_level Veggies")
         assert res.get("ok") is True
 
@@ -219,7 +219,7 @@ def main() -> int:
             time.sleep(0.4)
 
         assert players and players.get("p1Exists") and players.get("p2Exists"), f"Expected both P1 and P2 in level_veggies, got {players}"
-        print(f"[QA] Step 5 PASS — Both Cuphead (P1) and Mugman (P2) spawned in Boss Level 'scene_level_veggies': {json.dumps(players)}")
+        print(f"[QA] Step 5 PASS - Both Cuphead (P1) and Mugman (P2) spawned in Boss Level 'scene_level_veggies': {json.dumps(players)}")
 
         # 6. Inject PlayerTwo State + WeaponAction packets and verify live Puppet Transform & Weapon Firing
         state_b64 = base64.b64encode(build_player_state_payload(100, 1, -125.0, -210.0)).decode("ascii")
@@ -228,13 +228,13 @@ def main() -> int:
         bridge_cmd(f"inject_packet {wep_b64}")
 
         players_after = bridge_cmd("get_players")
-        print(f"[QA] Step 6 PASS — PlayerTwo synced position & shooting in Boss Level: {json.dumps(players_after)}")
+        print(f"[QA] Step 6 PASS - PlayerTwo synced position & shooting in Boss Level: {json.dumps(players_after)}")
         assert abs(players_after["p2x"] - (-125.0)) < 1.0, f"Expected p2x near -125.0, got {players_after['p2x']}"
         assert players_after["p2Shooting"] is True, "Expected p2Shooting=true after WeaponAction BasicStart"
 
         # 7. Verify Edge Cases & All 8 v1.1.0 Multiplayer Sync Improvements
         edge = bridge_cmd("verify_edge_cases")
-        print(f"[QA] Step 7 PASS — Edge-Case & v1.1.0 Subsystems Verified: {json.dumps(edge)}")
+        print(f"[QA] Step 7 PASS - Edge-Case & v1.1.0 Subsystems Verified: {json.dumps(edge)}")
         assert edge.get("ok") is True, f"Expected ok=True, got {edge}"
         assert edge.get("pauseLeaveProtected") is True, "Expected Pause Player2Leave protection to keep Multiplayer=true"
         assert edge.get("loadoutSynced") is True, "Expected real-time LoadoutSync to update PlayerTwo loadout (including Ms. Chalice)"
@@ -262,11 +262,13 @@ def main() -> int:
         assert edge.get("v130PacketsVerified") is True, "Expected BossPhaseChange, MausoleumGhostParried, and MapLevelSelectSync packets valid"
         assert edge.get("mapTetherAndBoatmanGuardVerified") is True, "Expected Map player position tether normalization and DLC Boatman disabler"
         assert edge.get("v132FixesVerified") is True, "Expected v1.3.2 DialogueSync, EquipMenuSync, ShopStateSync, MausoleumGhostSync, EnemySync, and Rich Diagnostic Logger"
+        assert edge.get("v133FixesVerified") is True, "Expected v1.3.3 True LevelReadyGate, EntityDamageSync, BossEntitySync, BaronessMiniBossSync, and Manual Full Resync"
 
         with open(LOG_FILE, "r", encoding="utf-8") as lf:
             log_text = lf.read()
-        assert "[CupheadCoopV1.3.2]" in log_text, "Expected [CupheadCoopV1.3.2] version tag in CupheadCoop.log"
+        assert "[CupheadCoopV1.3.3]" in log_text, "Expected [CupheadCoopV1.3.3] version tag in CupheadCoop.log"
         assert "[CoopDiag] SceneLoaded:" in log_text, "Expected [CoopDiag] SceneLoaded rich diagnostic log entry in CupheadCoop.log"
+        assert "[CoopDiag] TriggerManualFullResync executed" in log_text, "Expected [CoopDiag] TriggerManualFullResync diagnostic entry in CupheadCoop.log"
 
         print("RESULT: PASS")
         return 0

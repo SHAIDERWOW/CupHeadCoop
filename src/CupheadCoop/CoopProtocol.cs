@@ -33,6 +33,9 @@ namespace CupheadCoop
         ShopStateSync = 18,
         MausoleumGhostSync = 19,
         EnemySync = 20,
+        BossEntitySync = 21,
+        EntityDamageSync = 22,
+        FullResyncRequest = 23,
         UdpAck = 250
     }
 
@@ -78,7 +81,9 @@ namespace CupheadCoop
         LevelReady = 14,
         PauseSync = 15,
         MausoleumGhostParried = 16,
-        SpawnerTriggerSync = 17
+        SpawnerTriggerSync = 17,
+        BaronessMiniBossSync = 18,
+        VeggiesStateSync = 19
     }
 
     public enum AchievementSyncKind : byte
@@ -128,6 +133,29 @@ namespace CupheadCoop
         public float Health;
         public sbyte ScaleX;
         public byte StateFlags;
+    }
+
+    public struct BossEntitySyncEntry
+    {
+        public int EntityKey;
+        public int TypeHash;
+        public float PosX;
+        public float PosY;
+        public float ScaleX;
+        public float SubHp;
+        public int AnimStateHash;
+        public byte StateByte;
+        public byte Flags;
+    }
+
+    public struct EntityDamageEntry
+    {
+        public int TypeHash;
+        public byte InstanceOrder;
+        public byte DamageSourceByte;
+        public float Damage;
+        public float PosX;
+        public float PosY;
     }
 
     public struct PlayerStatePacket
@@ -198,7 +226,7 @@ namespace CupheadCoop
     public static class CoopProtocol
     {
         public const uint ProtocolVersion = 2;
-        public const string ModVersion = "1.3.2";
+        public const string ModVersion = "1.3.3";
 
         public static byte[] BuildHandshake(
             uint epoch,
@@ -536,6 +564,65 @@ namespace CupheadCoop
                     bw.Write(entries[i].ScaleX);
                     bw.Write(entries[i].StateFlags);
                 }
+                return ms.ToArray();
+            }
+        }
+
+        public static byte[] BuildBossEntitySync(uint tick, BossEntitySyncEntry[] entries, int count)
+        {
+            int safeCount = (entries != null) ? Math.Min(count, entries.Length) : 0;
+            using (MemoryStream ms = new MemoryStream(10 + safeCount * 30))
+            using (BinaryWriter bw = new BinaryWriter(ms))
+            {
+                bw.Write((byte)PacketType.BossEntitySync);
+                bw.Write(tick);
+                bw.Write((ushort)safeCount);
+                for (int i = 0; i < safeCount; i++)
+                {
+                    bw.Write(entries[i].EntityKey);
+                    bw.Write(entries[i].TypeHash);
+                    bw.Write(entries[i].PosX);
+                    bw.Write(entries[i].PosY);
+                    bw.Write(entries[i].ScaleX);
+                    bw.Write(entries[i].SubHp);
+                    bw.Write(entries[i].AnimStateHash);
+                    bw.Write(entries[i].StateByte);
+                    bw.Write(entries[i].Flags);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        public static byte[] BuildEntityDamageSync(byte attackerPlayerId, EntityDamageEntry[] entries, int count)
+        {
+            int safeCount = (entries != null) ? Math.Min(count, entries.Length) : 0;
+            using (MemoryStream ms = new MemoryStream(8 + safeCount * 18))
+            using (BinaryWriter bw = new BinaryWriter(ms))
+            {
+                bw.Write((byte)PacketType.EntityDamageSync);
+                bw.Write(attackerPlayerId);
+                bw.Write((ushort)safeCount);
+                for (int i = 0; i < safeCount; i++)
+                {
+                    bw.Write(entries[i].TypeHash);
+                    bw.Write(entries[i].InstanceOrder);
+                    bw.Write(entries[i].DamageSourceByte);
+                    bw.Write(entries[i].Damage);
+                    bw.Write(entries[i].PosX);
+                    bw.Write(entries[i].PosY);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        public static byte[] BuildFullResyncRequest(byte requesterPlayerId, int activeLevelId)
+        {
+            using (MemoryStream ms = new MemoryStream(8))
+            using (BinaryWriter bw = new BinaryWriter(ms))
+            {
+                bw.Write((byte)PacketType.FullResyncRequest);
+                bw.Write(requesterPlayerId);
+                bw.Write(activeLevelId);
                 return ms.ToArray();
             }
         }
