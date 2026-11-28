@@ -35,7 +35,7 @@
   - **Loja do Porkrind Sincronizada (`ShopStateSync`):** Os dois jogadores navegam de forma independente na loja, e o jogo aguarda ambos apertarem Sair antes de voltar ao Mapa-Múndi.
   - **Diálogos com NPCs e Ms. Chalice Sincronizados (`DialogueSync`):** Sincroniza abertura e fim dos diálogos nos dois PCs e posiciona ambos nas coordenadas exatas do mundo (Elder Kettle, Padaria do Saltbaker, Ms. Chalice no Mausoléu e Torre do Rei) sem travar movimentos.
   - **Mausoléu Sincronizado (`MausoleumGhostSync`):** Fantasmas sincronizados pelo Host, parries espelhados entre os dois jogadores, cutscene de vitória da Ms. Chalice sincronizada no Cliente e proteção contra "Game Over" falso.
-  - **Sincronização de Inimigos em Run & Gun, Avião e Chefes (`EnemySync` & `SpawnerTriggerSync`):** Sincroniza gatilhos de spawners, posições, vida, mortes e dano em inimigos Run & Gun e invocações destruíveis (como as cenourinhas do Botânico Rebelde), além de tiros do Player 2 no avião após Retry.
+  - **Sincronização de Inimigos em Run & Gun, Avião e Chefes (`EnemySync` & `SpawnerTriggerSync`):** Sincroniza gatilhos de spawners, posições, vida, mortes e dano em inimigos Run & Gun e invocações destruíveis (como as cenourinhas do Botânico Rebelde), com cache otimizado de entidades no Guest, proteção de inimigos fixos/em trilho e interpolação por frame com velocidade predita (`InterpolateRemoteEntitiesSmoothly`) para rolagem de câmera fluida e sem engasgos no Run & Gun.
   - **Comandos Bidirecionais (`SceneRequestSync`):** Qualquer um dos dois jogadores (Host ou Player 2) pode dar *Retry/Restart* (com filtro contra o bug do "espírito invisível"), voltar ao Mapa ou iniciar fases pelo Mapa-Múndi. Voltar ao Menu Principal ou sair da sala zera movimentos residuais e fecha o lobby de forma limpa.
   - **Espelhamento do Mapa-Múndi em Memória RAM (`WorldSaveMirror`):** Sincroniza pontes abertas, bandeiras de chefes vencidos e diálogos de NPCs (`Dialoguer`) do Host na memória RAM do Cliente, **sem sobrescrever o arquivo de save pessoal do Cliente no HD**.
   - **Dano Universal Independente e Sincronização de Entidades de Chefe (`EntityDamageSync` & `BossEntitySync`):** Tanto o Jogador 1 quanto o Jogador 2 causam 100% do próprio dano real sem lag na sua tela (mesmo se o parceiro morrer ou ficar AFK), replicado em todos os alvos com `DamageReceiver` (incluindo sub-chefes como Batata/Cebola/Cenoura no Botânico Rebelde, sub-chefes da Baronesa Von Bombom, partes do Robô do Dr. Kahl, Run & Gun e inimigos de Avião), junto com replicação contínua (20 Hz) de posição, direção, sub-HP e tabelas de padrões de ataque dos chefes.
@@ -60,7 +60,7 @@
 
 > **Observação:** Você e seu amigo precisam ter o jogo Cuphead original na Steam.
 
-1. Baixe o arquivo `CupheadCoop-v1.3.3.zip` na página de [Releases](https://github.com/SHAIDERWOW/CupHeadCoop/releases) (ou no [Nexus Mods](https://www.nexusmods.com/cuphead/mods/219)).
+1. Baixe o arquivo `CupheadCoop-v1.3.4.zip` na página de [Releases](https://github.com/SHAIDERWOW/CupHeadCoop/releases) (ou no [Nexus Mods](https://www.nexusmods.com/cuphead/mods/219)).
 2. Extraia o conteúdo do arquivo `.zip` diretamente dentro da pasta de instalação do seu Cuphead:
    - Caminho padrão da Steam: `C:\Program Files (x86)\Steam\steamapps\common\Cuphead\`
 3. Verifique se os arquivos abaixo estão na pasta junto com o `Cuphead.exe`:

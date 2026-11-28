@@ -35,7 +35,7 @@
   - **Porkrind's Shop Co-Wait (`ShopStateSync`):** Both players browse independently in Porkrind's Emporium, and the shop waits until both press Exit before returning to the World Map.
   - **NPC & Ms. Chalice Dialogue Sync (`DialogueSync`):** Synchronizes NPC dialogues across both PCs and positions both players at exact world coordinates (Elder Kettle, Saltbaker's Bakery, Ms. Chalice in Mausoleum, King's Leap) so neither player freezes waiting to move.
   - **Mausoleum Ghost, Parry & Victory Sync (`MausoleumGhostSync`):** Host-authoritative ghost waves, mirrored ghost parries across both screens, synchronized `OnPreWin` Ms. Chalice cutscene, and false client-side Game Over prevention.
-  - **Run-n-Gun, Airplane & Boss Summon Enemy Sync (`EnemySync` & `SpawnerTriggerSync`):** Synchronizes enemy spawner triggers, enemy/minion positions, HP, deaths, and Client-to-Host damage reports (including homing carrots in The Root Pack), plus full Airplane basic shot / Retry synchronization.
+  - **Run-n-Gun, Airplane & Boss Summon Enemy Sync (`EnemySync` & `SpawnerTriggerSync`):** Synchronizes enemy spawner triggers, enemy/minion positions, HP, deaths, and Client-to-Host damage reports (including homing carrots in The Root Pack), with Guest-side scene caching, path-enemy Bezier preservation, pre-placed enemy protection, and per-frame velocity-predicted puppet & camera scroll interpolation (`InterpolateRemoteEntitiesSmoothly`) for stutter-free Run & Gun stages.
   - **Two-Way Scene & Retry Controls (`SceneRequestSync`):** Either player (Host or Client) can trigger Retry/Restart (with stale-death packet filtering & invisible spirit self-healing), Return to Map, or enter a stage from the World Map. Returning to the Main Menu automatically closes the lobby cleanly and halts any residual movement.
   - **In-Memory World Map & Dialoguer Mirror (`WorldSaveMirror`):** Mirrors the Host's World Map state (bridges, boss completion flags, NPC dialogues via `Dialoguer`) in the Client's RAM while protecting the Client's personal local save files on disk from being overwritten.
   - **Universal Shooter-Authoritative Damage & Boss Entity Sync (`EntityDamageSync` & `BossEntitySync`):** Both Player 1 and Player 2 deal 100% real, zero-latency damage on their own screens (even if the partner is dead or AFK), replicated across all `DamageReceiver` targets (including multi-entity/sub-boss fights like The Root Pack Potato/Onion/Carrot, Baroness Von Bon Bon mini-bosses, Dr. Kahl's Robot parts, Run-n-Gun, and Airplane enemies), alongside 20 Hz Host-authoritative boss position, facing, sub-HP, and deterministic pattern array synchronization.
@@ -60,7 +60,7 @@
 
 > **Note:** Both you and your friend must have a legitimate copy of Cuphead on Steam.
 
-1. Download the latest `CupheadCoop-v1.3.3.zip` from the [Releases](https://github.com/SHAIDERWOW/CupHeadCoop/releases) page (or from [Nexus Mods](https://www.nexusmods.com/cuphead/mods/219)).
+1. Download the latest `CupheadCoop-v1.3.4.zip` from the [Releases](https://github.com/SHAIDERWOW/CupHeadCoop/releases) page (or from [Nexus Mods](https://www.nexusmods.com/cuphead/mods/219)).
 2. Extract the contents of the `.zip` directly into your Cuphead game folder:
    - Default Steam path: `C:\Program Files (x86)\Steam\steamapps\common\Cuphead\`
 3. Verify that the following files are present in the folder next to `Cuphead.exe`:
