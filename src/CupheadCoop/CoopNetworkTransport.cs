@@ -11,6 +11,9 @@ namespace CupheadCoop
     {
         private const int SteamChannelUnreliable = 0;
         private const int SteamChannelReliable = 1;
+        private const int SteamChannelDamage = 2;
+        private const int MaxPacketsPerChannelPerFrame = 64;
+        private const int MaxTrackedReliableSeqs = 2048;
         private const byte UdpFlagReliable = 0x80;
         private const byte UdpFlagUnreliable = 0x00;
 
@@ -28,15 +31,30 @@ namespace CupheadCoop
         public string StatusMessage { get; set; }
         public ulong PendingInviteLobbyId { get { return _pendingLobbyJoinId; } }
         public int AutoReconnectAttemptsLeft { get { return _autoReconnectAttemptsLeft; } }
+        public int TrackedReliableSeqCount { get { return _receivedReliableSeqs.Count; } }
 
-        public event Action<byte[]> OnPacketReceived;
+        public event Action<byte[], int> OnPacketReceived;
         public event Action OnPeerConnected;
         public event Action OnPeerDisconnected;
 
         private UdpClient _udpClient;
         private uint _nextReliableSeq = 1;
+        private uint _highestReceivedReliableSeq;
         private readonly HashSet<uint> _receivedReliableSeqs = new HashSet<uint>();
+        private readonly Queue<uint> _receivedReliableSeqOrder = new Queue<uint>();
         private readonly Dictionary<uint, PendingReliablePacket> _pendingReliables = new Dictionary<uint, PendingReliablePacket>();
+
+        // Reusable zero-allocation receive and per-frame snapshot coalescing buffers (v1.3.5)
+        private byte[] _steamRecvBuffer = new byte[4096];
+        private byte[] _udpRecvBuffer = new byte[4096];
+        private byte[] _coalescedPlayerStateBuf = new byte[64];
+        private int _coalescedPlayerStateLen;
+        private uint _coalescedPlayerStateTick;
+        private byte[] _coalescedBossSyncBuf = new byte[1024];
+        private int _coalescedBossSyncLen;
+        private uint _coalescedBossSyncTick;
+        private byte[] _coalescedEnemySyncBuf = new byte[1024];
+        private int _coalescedEnemySyncLen;
 
         // Cold-launch (+connect_lobby) & Save-Init Guard state
         private ulong _pendingLobbyJoinId;
@@ -59,9 +77,19 @@ namespace CupheadCoop
         private bool _steamCallbacksRegistered;
         private static System.Reflection.FieldInfo _steamInstanceField;
         private static System.Reflection.FieldInfo _steamInitField;
+        private static bool _steamInitializedCached;
+        private static int _nextSteamInitCheckTick;
 
         public static bool IsSteamInitialized()
         {
+            if (_steamInitializedCached)
+                return true;
+
+            int nowTick = Environment.TickCount;
+            if (_nextSteamInitCheckTick != 0 && (nowTick - _nextSteamInitCheckTick) < 0)
+                return false;
+            _nextSteamInitCheckTick = nowTick + 250;
+
             try
             {
                 if (_steamInstanceField == null || _steamInitField == null)
@@ -78,9 +106,10 @@ namespace CupheadCoop
                 if (_steamInstanceField != null && _steamInitField != null)
                 {
                     object instance = _steamInstanceField.GetValue(null);
-                    if (instance != null)
+                    if (instance != null && (bool)_steamInitField.GetValue(instance))
                     {
-                        return (bool)_steamInitField.GetValue(instance);
+                        _steamInitializedCached = true;
+                        return true;
                     }
                 }
             }
@@ -284,12 +313,42 @@ namespace CupheadCoop
             }
 
             _pendingReliables.Clear();
-            _receivedReliableSeqs.Clear();
+            ResetReliableSeqTracking();
             if (updateStatusToDisconnected)
                 StatusMessage = "Disconnected";
 
             if (wasConnected && OnPeerDisconnected != null)
                 OnPeerDisconnected();
+        }
+
+        private void ResetReliableSeqTracking()
+        {
+            _receivedReliableSeqs.Clear();
+            _receivedReliableSeqOrder.Clear();
+            _highestReceivedReliableSeq = 0;
+        }
+
+        public bool TrackReceivedReliableSeq(uint seq)
+        {
+            if (_highestReceivedReliableSeq > (uint)MaxTrackedReliableSeqs
+                && seq <= _highestReceivedReliableSeq - (uint)MaxTrackedReliableSeqs)
+            {
+                return false;
+            }
+
+            if (!_receivedReliableSeqs.Add(seq))
+                return false;
+
+            _receivedReliableSeqOrder.Enqueue(seq);
+            if (seq > _highestReceivedReliableSeq)
+                _highestReceivedReliableSeq = seq;
+
+            while (_receivedReliableSeqOrder.Count > MaxTrackedReliableSeqs)
+            {
+                uint oldest = _receivedReliableSeqOrder.Dequeue();
+                _receivedReliableSeqs.Remove(oldest);
+            }
+            return true;
         }
 
         public void HandleUnexpectedPeerDrop(string reason)
@@ -311,7 +370,7 @@ namespace CupheadCoop
             }
             RemoteSteamId = CSteamID.Nil;
             _pendingReliables.Clear();
-            _receivedReliableSeqs.Clear();
+            ResetReliableSeqTracking();
 
             if (Role == CoopRole.Host && UsingSteamP2P && CurrentLobbyId.IsValid())
             {
@@ -350,6 +409,16 @@ namespace CupheadCoop
 
         public void Send(byte[] payload, bool reliable)
         {
+            SendInternal(payload, reliable, false);
+        }
+
+        public void SendBufferedDamage(byte[] payload)
+        {
+            SendInternal(payload, true, true);
+        }
+
+        private void SendInternal(byte[] payload, bool reliable, bool bufferedDamageChannel)
+        {
             if (payload == null || payload.Length == 0 || Role == CoopRole.None)
                 return;
 
@@ -358,8 +427,23 @@ namespace CupheadCoop
                 if (!IsSteamInitialized() || !RemoteSteamId.IsValid())
                     return;
 
-                EP2PSend sendType = reliable ? EP2PSend.k_EP2PSendReliable : EP2PSend.k_EP2PSendUnreliableNoDelay;
-                int channel = reliable ? SteamChannelReliable : SteamChannelUnreliable;
+                EP2PSend sendType;
+                int channel;
+                if (bufferedDamageChannel)
+                {
+                    sendType = EP2PSend.k_EP2PSendReliableWithBuffering;
+                    channel = SteamChannelDamage;
+                }
+                else if (reliable)
+                {
+                    sendType = EP2PSend.k_EP2PSendReliable;
+                    channel = SteamChannelReliable;
+                }
+                else
+                {
+                    sendType = EP2PSend.k_EP2PSendUnreliableNoDelay;
+                    channel = SteamChannelUnreliable;
+                }
                 SteamNetworking.SendP2PPacket(RemoteSteamId, payload, (uint)payload.Length, sendType, channel);
                 return;
             }
@@ -438,6 +522,7 @@ namespace CupheadCoop
             {
                 PollSteamChannel(SteamChannelUnreliable);
                 PollSteamChannel(SteamChannelReliable);
+                PollSteamChannel(SteamChannelDamage);
 
                 if (IsConnected && (DateTime.UtcNow - _lastPacketReceivedUtc).TotalSeconds > SteamTimeoutSeconds)
                 {
@@ -451,15 +536,97 @@ namespace CupheadCoop
             }
         }
 
+        private static void EnsureBufferCapacity(ref byte[] buf, int needed)
+        {
+            if (buf == null || buf.Length < needed)
+            {
+                int newLen = Math.Max(needed, buf != null ? buf.Length * 2 : 1024);
+                buf = new byte[newLen];
+            }
+        }
+
+        private bool TryCoalesceUnreliableSnapshot(byte[] buf, int len)
+        {
+            if (buf == null || len <= 0)
+                return false;
+
+            PacketType pType = (PacketType)buf[0];
+            if (pType == PacketType.PlayerState && len >= PlayerStatePacket.WireSize)
+            {
+                uint tick = BitConverter.ToUInt32(buf, 1);
+                if (_coalescedPlayerStateLen == 0 || (int)(tick - _coalescedPlayerStateTick) >= 0)
+                {
+                    EnsureBufferCapacity(ref _coalescedPlayerStateBuf, len);
+                    Buffer.BlockCopy(buf, 0, _coalescedPlayerStateBuf, 0, len);
+                    _coalescedPlayerStateLen = len;
+                    _coalescedPlayerStateTick = tick;
+                }
+                return true;
+            }
+            if (pType == PacketType.BossEntitySync && len >= 7)
+            {
+                uint tick = BitConverter.ToUInt32(buf, 1);
+                if (_coalescedBossSyncLen == 0
+                    || tick == uint.MaxValue
+                    || (_coalescedBossSyncTick != uint.MaxValue && (int)(tick - _coalescedBossSyncTick) >= 0))
+                {
+                    EnsureBufferCapacity(ref _coalescedBossSyncBuf, len);
+                    Buffer.BlockCopy(buf, 0, _coalescedBossSyncBuf, 0, len);
+                    _coalescedBossSyncLen = len;
+                    _coalescedBossSyncTick = tick;
+                }
+                return true;
+            }
+            if (pType == PacketType.EnemySync && len >= 4)
+            {
+                EnsureBufferCapacity(ref _coalescedEnemySyncBuf, len);
+                Buffer.BlockCopy(buf, 0, _coalescedEnemySyncBuf, 0, len);
+                _coalescedEnemySyncLen = len;
+                return true;
+            }
+            return false;
+        }
+
+        private void FlushCoalescedSnapshots()
+        {
+            if (_coalescedPlayerStateLen > 0)
+            {
+                int len = _coalescedPlayerStateLen;
+                _coalescedPlayerStateLen = 0;
+                HandleRawPayload(_coalescedPlayerStateBuf, len);
+            }
+            if (_coalescedBossSyncLen > 0)
+            {
+                int len = _coalescedBossSyncLen;
+                _coalescedBossSyncLen = 0;
+                HandleRawPayload(_coalescedBossSyncBuf, len);
+            }
+            if (_coalescedEnemySyncLen > 0)
+            {
+                int len = _coalescedEnemySyncLen;
+                _coalescedEnemySyncLen = 0;
+                HandleRawPayload(_coalescedEnemySyncBuf, len);
+            }
+        }
+
         private void PollSteamChannel(int channel)
         {
             uint msgSize;
-            while (SteamNetworking.IsP2PPacketAvailable(out msgSize, channel))
+            int drained = 0;
+            bool coalesceSnapshots = (channel == SteamChannelUnreliable);
+
+            while (drained < MaxPacketsPerChannelPerFrame && SteamNetworking.IsP2PPacketAvailable(out msgSize, channel))
             {
-                byte[] buffer = new byte[msgSize];
+                drained++;
+                if (msgSize == 0)
+                    break;
+
+                int needed = (int)msgSize;
+                EnsureBufferCapacity(ref _steamRecvBuffer, needed);
+
                 uint bytesRead;
                 CSteamID senderId;
-                if (SteamNetworking.ReadP2PPacket(buffer, msgSize, out bytesRead, out senderId, channel))
+                if (SteamNetworking.ReadP2PPacket(_steamRecvBuffer, msgSize, out bytesRead, out senderId, channel))
                 {
                     _lastPacketReceivedUtc = DateTime.UtcNow;
                     if (!RemoteSteamId.IsValid() && senderId != SteamUser.GetSteamID())
@@ -471,8 +638,21 @@ namespace CupheadCoop
                         if (OnPeerConnected != null)
                             OnPeerConnected();
                     }
-                    HandleRawPayload(buffer);
+
+                    int len = (int)bytesRead;
+                    if (len > 0)
+                    {
+                        if (!coalesceSnapshots || !TryCoalesceUnreliableSnapshot(_steamRecvBuffer, len))
+                        {
+                            HandleRawPayload(_steamRecvBuffer, len);
+                        }
+                    }
                 }
+            }
+
+            if (coalesceSnapshots)
+            {
+                FlushCoalescedSnapshots();
             }
         }
 
@@ -480,8 +660,10 @@ namespace CupheadCoop
         {
             try
             {
-                while (_udpClient != null && _udpClient.Available > 0)
+                int drained = 0;
+                while (drained < MaxPacketsPerChannelPerFrame && _udpClient != null && _udpClient.Available > 0)
                 {
+                    drained++;
                     IPEndPoint sender = new IPEndPoint(IPAddress.Any, 0);
                     byte[] datagram = _udpClient.Receive(ref sender);
                     if (datagram == null || datagram.Length < 2)
@@ -492,7 +674,7 @@ namespace CupheadCoop
                     if (Role == CoopRole.Host && (RemoteUdpEndPoint == null || !RemoteUdpEndPoint.Equals(sender)))
                     {
                         RemoteUdpEndPoint = sender;
-                        _receivedReliableSeqs.Clear();
+                        ResetReliableSeqTracking();
                         _pendingReliables.Clear();
                         if (!IsConnected)
                         {
@@ -519,20 +701,26 @@ namespace CupheadCoop
                         uint seq = BitConverter.ToUInt32(datagram, 1);
                         SendUdpAck(seq);
 
-                        if (!_receivedReliableSeqs.Add(seq))
-                            continue; // Duplicate reliable packet; ignore
+                        if (!TrackReceivedReliableSeq(seq))
+                            continue; // Duplicate or expired reliable packet; ignore
 
-                        byte[] payload = new byte[datagram.Length - 5];
-                        Buffer.BlockCopy(datagram, 5, payload, 0, payload.Length);
-                        HandleRawPayload(payload);
+                        int payloadLen = datagram.Length - 5;
+                        EnsureBufferCapacity(ref _udpRecvBuffer, payloadLen);
+                        Buffer.BlockCopy(datagram, 5, _udpRecvBuffer, 0, payloadLen);
+                        HandleRawPayload(_udpRecvBuffer, payloadLen);
                     }
                     else
                     {
-                        byte[] payload = new byte[datagram.Length - 1];
-                        Buffer.BlockCopy(datagram, 1, payload, 0, payload.Length);
-                        HandleRawPayload(payload);
+                        int payloadLen = datagram.Length - 1;
+                        EnsureBufferCapacity(ref _udpRecvBuffer, payloadLen);
+                        Buffer.BlockCopy(datagram, 1, _udpRecvBuffer, 0, payloadLen);
+                        if (!TryCoalesceUnreliableSnapshot(_udpRecvBuffer, payloadLen))
+                        {
+                            HandleRawPayload(_udpRecvBuffer, payloadLen);
+                        }
                     }
                 }
+                FlushCoalescedSnapshots();
             }
             catch (SocketException)
             {
@@ -595,24 +783,27 @@ namespace CupheadCoop
                 if (OnPeerConnected != null)
                     OnPeerConnected();
             }
-            HandleRawPayload(payload);
+            if (payload != null)
+            {
+                HandleRawPayload(payload, payload.Length);
+            }
         }
 
-        private void HandleRawPayload(byte[] payload)
+        private void HandleRawPayload(byte[] payload, int length)
         {
-            if (payload == null || payload.Length == 0)
+            if (payload == null || length <= 0 || length > payload.Length)
                 return;
 
             _lastPacketReceivedUtc = DateTime.UtcNow;
 
             PacketType pType = (PacketType)payload[0];
-            if (pType == PacketType.Ping && payload.Length >= 9)
+            if (pType == PacketType.Ping && length >= 9)
             {
                 long sentTicks = BitConverter.ToInt64(payload, 1);
                 Send(CoopProtocol.BuildPingPong(PacketType.Pong, sentTicks), false);
                 return;
             }
-            if (pType == PacketType.Pong && payload.Length >= 9)
+            if (pType == PacketType.Pong && length >= 9)
             {
                 long sentTicks = BitConverter.ToInt64(payload, 1);
                 long elapsedTicks = DateTime.UtcNow.Ticks - sentTicks;
@@ -621,7 +812,7 @@ namespace CupheadCoop
             }
 
             if (OnPacketReceived != null)
-                OnPacketReceived(payload);
+                OnPacketReceived(payload, length);
         }
 
         private void OnSteamLobbyCreated(LobbyCreated_t param, bool bIOFailure)

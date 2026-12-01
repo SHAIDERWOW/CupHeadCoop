@@ -80,10 +80,10 @@ def bridge_cmd(cmd: str, timeout: float = 5.0) -> dict:
 
 
 def build_handshake_payload(epoch: int = 1, rng_seed: int = 424242) -> bytes:
-    # PacketType.Handshake = 1, ProtocolVersion = 2, epoch, rng_seed, pWep, sWep, super, charm, hasDlc=1, stage=0 (Hello), version="1.3.4"
+    # PacketType.Handshake = 1, ProtocolVersion = 2, epoch, rng_seed, pWep, sWep, super, charm, hasDlc=1, stage=0 (Hello), version="1.3.5"
     return (
         struct.pack("<BIIiiiiiBB", 1, 2, epoch, rng_seed, 1456773641, 0, 1456815409, 1522153206, 1, 0)
-        + b"\x051.3.4"
+        + b"\x051.3.5"
     )
 
 
@@ -147,7 +147,7 @@ def main() -> int:
         "-coop-host-udp", "26891",
     ]
 
-    print("[QA] Launching isolated Cuphead test instance (1.3.4)...")
+    print("[QA] Launching isolated Cuphead test instance (1.3.5)...")
     reg_backup = backup_cuphead_registry()
     proc = subprocess.Popen(args, cwd=TEST_INSTALL_DIR)
 
@@ -265,10 +265,11 @@ def main() -> int:
         assert edge.get("v132FixesVerified") is True, "Expected v1.3.2 DialogueSync, EquipMenuSync, ShopStateSync, MausoleumGhostSync, EnemySync, and Rich Diagnostic Logger"
         assert edge.get("v133FixesVerified") is True, "Expected v1.3.3 True LevelReadyGate, EntityDamageSync, BossEntitySync, BaronessMiniBossSync, and Manual Full Resync"
         assert edge.get("v134FixesVerified") is True, "Expected v1.3.4 Guest Anti-Stutter, Out-of-Order Tick Filter, Per-Frame Velocity Interpolation, and Pre-Placed Enemy Protection"
+        assert edge.get("v135FixesVerified") is True, "Expected v1.3.5 Strict 2-Phase LevelReadyGate (zero echo storm), Once-Per-Load RNG Guard, BossPhaseChange Pattern Preservation, 1-Step Generic Phase Advancement, Client Pre-Gate, and BossEntitySync Monotonic Tick Filter"
 
         with open(LOG_FILE, "r", encoding="utf-8") as lf:
             log_text = lf.read()
-        assert "[CupheadCoopV1.3.4]" in log_text, "Expected [CupheadCoopV1.3.4] version tag in CupheadCoop.log"
+        assert "[CupheadCoopV1.3.5]" in log_text, "Expected [CupheadCoopV1.3.5] version tag in CupheadCoop.log"
         assert "[CoopDiag] SceneLoaded: The Root Pack [raw=scene_level_veggies" in log_text, "Expected official boss/stage name in [CoopDiag] SceneLoaded log"
         assert "[CoopDiag] TriggerManualFullResync executed" in log_text, "Expected [CoopDiag] TriggerManualFullResync diagnostic entry in CupheadCoop.log"
         assert "[UNITY Error]" not in log_text, f"Unexpected [UNITY Error] in CupheadCoop.log:\n{log_text}"

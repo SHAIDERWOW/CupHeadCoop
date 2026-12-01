@@ -45,11 +45,17 @@ namespace CupheadCoop
         private int _lastSyncedInventoryCount = -1;
         private bool _lastDjimmiState;
 
-        // 1. LevelReadyGate state
+        // 1. LevelReadyGate state (v1.3.5 strict 2-phase barrier, zero echo storm)
         private bool _waitingAtLevelReadyGate;
         private bool _gatePausedGameplay;
         private int _levelReadyGateLevelId = -1;
+        private int _levelReadyGateSeq = -1;
         private int _remoteReadyForLevelId = -1;
+        private int _remoteReadyForSeq = -1;
+        private bool _levelReadyGoSentForCurrentSeq;
+        private int _syncedRngForLevelInstanceId;
+        private int _levelReadySentCountForCurrentLevel;
+        private int _rngSyncCountForCurrentLevel;
         private float _levelReadyGateStartTime;
         private float _nextLevelReadyBroadcastTime;
 
@@ -96,13 +102,22 @@ namespace CupheadCoop
         private FieldInfo _bossCurrentHealthBackingField;
         private FieldInfo _bossTotalHealthField;
         private MethodInfo _bossDealDamageMethod;
-        private MethodInfo _bossDealDamageToNextNamedStateMethod;
         private MethodInfo _bossGetNextStateHealthTriggerMethod;
         private MethodInfo _bossWinInstantlyMethod;
         private FieldInfo _bossStateIndexField;
+        private FieldInfo _bossStatesArrayField;
+        private FieldInfo _bossOnStateChangeField;
+        private FieldInfo _bossStateHealthTriggerField;
         private float _lastHostBossCurrentHealth = -1f;
         private int _lastHostBossStateIndex;
         private bool _hostConfirmedLevelWin;
+        private bool _preGateBossHpActive;
+        private float _preGateSavedBossHp;
+        private float _preGateLiftedBossHp;
+        private float _preGateMinAllowedBossHp;
+        private Component _preGateSubHpOwner;
+        private float _preGateSavedSubHp;
+        private float _preGateLiftedSubHp;
 
         // 9. Retry Stale-Death Guard & Spirit Self-Healing (v1.3.0)
         private float _ignoreRemoteDeathUntilTime;
@@ -164,10 +179,20 @@ namespace CupheadCoop
         private sbyte _lastRemoteMapFacingY = -1;
         private float _lastTetherLogTime = -100f;
 
+        private struct CachedEnemyReceiverEntry
+        {
+            public DamageReceiver Receiver;
+            public Component Owner;
+            public int InstanceId;
+            public int OwnerTypeHash;
+            public byte InstanceOrder;
+        }
+
         // 17. Authoritative Boss Entity Sync, Universal DamageReceiver Sync & Manual Resync (v1.3.3 - B3rrYBAd & drimbik)
         private bool _gateFrozeTimeScale;
         private bool _applyingRemoteEntityDamage;
         private readonly HashSet<int> _neutralizedRemoteProjectiles = new HashSet<int>();
+        private readonly HashSet<int> _knownLocalProjectiles = new HashSet<int>();
         private readonly Dictionary<int, DamageReceiver> _hookedDamageReceivers = new Dictionary<int, DamageReceiver>();
         private readonly Dictionary<int, EntityDamageEntry> _pendingOutboundEntityDamage = new Dictionary<int, EntityDamageEntry>();
         private readonly Dictionary<int, float> _hostBossSubHpByInstance = new Dictionary<int, float>();
@@ -183,13 +208,27 @@ namespace CupheadCoop
         private float _nextDialogueCacheRefreshTime;
         private DialogueInteractionPoint[] _cachedDialoguePoints;
         private PlatformingLevelEnemySpawner[] _cachedLevelSpawners;
-        private readonly List<DamageReceiver> _cachedEnemyReceivers = new List<DamageReceiver>(32);
+        private readonly List<CachedEnemyReceiverEntry> _cachedEnemyReceivers = new List<CachedEnemyReceiverEntry>(32);
+        private readonly Dictionary<int, CachedEnemyReceiverEntry> _cachedEnemyReceiverById = new Dictionary<int, CachedEnemyReceiverEntry>(32);
+        private float _nextDamageMissRefreshTime;
 
-        // 18. Guest Anti-Stutter, Entity Caching & Per-Frame Velocity Interpolation (v1.3.4 - B3rrYBAd Run & Gun report)
+        // 18. Guest Anti-Stutter, Entity Caching & Per-Frame Velocity Interpolation (v1.3.4 / v1.3.5)
         private AbstractPlatformingLevelEnemy[] _cachedPlatformingEnemies;
         private float _nextPlatEnemiesRefreshTime;
         private readonly List<MonoBehaviour> _cachedBossEntities = new List<MonoBehaviour>(16);
+        private bool _bossEntitiesCachePopulated;
         private float _nextBossEntitiesRefreshTime;
+        private uint _lastRemoteBossSyncTick;
+        private VeggiesLevelCarrotHomingProjectile[] _cachedCarrotProjectiles;
+        private float _nextCarrotProjectilesRefreshTime;
+        private VeggiesLevelOnion _cachedVeggiesOnion;
+        private float _nextVeggiesOnionRefreshTime;
+        private readonly List<MonoBehaviour> _scratchBossEntities = new List<MonoBehaviour>(16);
+        private readonly List<BossEntitySyncEntry> _scratchBossSyncEntries = new List<BossEntitySyncEntry>(18);
+        private readonly HashSet<int> _scratchIntSetA = new HashSet<int>();
+        private readonly List<int> _scratchIntList = new List<int>(16);
+        private readonly List<AbstractCollidableObject> _scratchAuxEnemies = new List<AbstractCollidableObject>(12);
+        private readonly List<EnemySyncEntry> _scratchEnemySyncEntries = new List<EnemySyncEntry>(30);
         private MausoleumLevelGhostBase[] _cachedMausoleumGhosts;
         private float _nextMausoleumGhostsRefreshTime;
         private float _nextMapBoatmanCheckTime;
@@ -218,6 +257,7 @@ namespace CupheadCoop
         // Cached 60Hz reflection handles & pre-boxed values (eliminates Unity 2017 Boehm GC allocations per tick)
         private static readonly object BoxedTrue = true;
         private static readonly object BoxedFalse = false;
+        private static readonly object BoxedZeroFloat = 0f;
         private static readonly object[] BoxedTrueArgArray = new object[] { true };
         private static FieldInfo _playerSlotsField;
         private static FieldInfo _slotJoinStateField;
@@ -227,6 +267,7 @@ namespace CupheadCoop
         private static object _boxedSlotJoined;
         private static object _boxedSlotController;
         private static FieldInfo _playerInputActionsBf;
+        private static FieldInfo _playerManagerCurrentIdField;
         private static FieldInfo _statsHardInvincField;
         private static FieldInfo _statsHealthMaxBf;
         private static FieldInfo _statsHealthBf;
@@ -239,6 +280,46 @@ namespace CupheadCoop
         private static MethodInfo _lvlWepStartBasicMethod;
         private static MethodInfo _lvlWepEndBasicMethod;
         private static FieldInfo _planeWepCurrentField;
+        private static PropertyInfo _planeWepStatesProp;
+        private static MethodInfo _planeWepStartMethod;
+        private static PropertyInfo _planeWepStateProp;
+        private static object _boxedPlaneWepReady;
+        private static MethodInfo _planeWepSwitchMethod;
+        private static MethodInfo _planeWepStartBasicMethod;
+        private static MethodInfo _planeWepEndBasicMethod;
+        private static FieldInfo _planeWepSuperField;
+        private static FieldInfo _planeWepChaliceSuperField;
+        private static FieldInfo _planeAnimShrinkStateField;
+        private static FieldInfo _arcExplosionDealerField;
+        private static FieldInfo _exploderExplosionDealerField;
+        private static FieldInfo _exploderExplosionWeaponField;
+        private static FieldInfo _abstractLvlWepPlayerField;
+        private static FieldInfo _planeBombExplosionDealerField;
+        private static readonly Dictionary<Type, FieldInfo> _superDealerFieldCache = new Dictionary<Type, FieldInfo>();
+        private static FieldInfo _platEnemyHpBf;
+        private static FieldInfo _platEnemyStartedBf;
+        private static MethodInfo _platEnemyDieMethod;
+        private static MethodInfo _platEnemyOnStartMethod;
+        private static FieldInfo _carrotHpField;
+        private static MethodInfo _carrotDieMethod;
+        private static FieldInfo _spawnerStartedField;
+        private static FieldInfo _spawnerEndedField;
+        private static MethodInfo _spawnerStartMethod;
+        private static MethodInfo _spawnerEndMethod;
+        private static FieldInfo _pdInventoriesField;
+        private static FieldInfo _invsP1Field;
+        private static FieldInfo _invsP2Field;
+        private static FieldInfo _invWepsField;
+        private static FieldInfo _invSupsField;
+        private static FieldInfo _invChmsField;
+        private static FieldInfo _dlgConvActiveField;
+        private static FieldInfo _dlgP1PosField;
+        private static FieldInfo _dlgP2PosField;
+        private static FieldInfo _robotPartHealthArrField;
+        private static FieldInfo _robotPartCurrentField;
+        private static FieldInfo _damageReceiverOnDamageTakenField;
+        private static FieldInfo _levelTimelineBf;
+        private static FieldInfo _baronessPropsField;
         private static FieldInfo _motorGroundedBf;
         private static FieldInfo _motorLockedBf;
         private static FieldInfo _motorParryingBf;
@@ -275,6 +356,9 @@ namespace CupheadCoop
 
         public uint LocalTick { get { return _localTick; } }
         public int CurrentRngSeed { get { return _currentRngSeed; } }
+        public int SceneLoadSequence { get { return _sceneLoadSequence; } }
+        public int LevelReadySentCountForCurrentLevel { get { return _levelReadySentCountForCurrentLevel; } }
+        public int RngSyncCountForCurrentLevel { get { return _rngSyncCountForCurrentLevel; } }
         public CoopOnlineInterface OnlineWrapper { get { return _onlineWrapper; } }
         public bool HandshakeCompleted { get { return _handshakeCompleted; } }
         public bool BothPlayersHaveDlc { get { return IsLocalDlcEnabled() && _remoteHasDlc; } }
@@ -290,6 +374,24 @@ namespace CupheadCoop
         public int EntityDamagePacketsAppliedCount { get { return _entityDamagePacketsAppliedCount; } }
         public int BossEntitySnapshotsAppliedCount { get { return _bossEntitySnapshotsAppliedCount; } }
         public int ManualResyncCount { get { return _manualResyncCount; } }
+
+        /// <summary>
+        /// Masks any 32-bit integer seed into [1..0x007FFFFF] (23-bit positive odd integer) so it never
+        /// overflows Math.Abs(int.MinValue), is never zero, and round-trips through IEEE 754 float with 0 bit loss.
+        /// </summary>
+        public static int NormalizeRngSeed(int seed)
+        {
+            return (seed & 0x007FFFFF) | 1;
+        }
+
+        private static void ResetSceneEndTransitionDelay()
+        {
+            try
+            {
+                SceneLoader.EndTransitionDelay = 0f;
+            }
+            catch { }
+        }
 
         public void SetIgnoreRemoteDeathWindow(float durationSeconds)
         {
@@ -331,6 +433,7 @@ namespace CupheadCoop
                 }
 
                 _playerInputActionsBf = typeof(PlayerInput).GetField("<actions>k__BackingField", AllFlags);
+                _playerManagerCurrentIdField = typeof(PlayerManager).GetField("currentId", AllFlags);
                 _statsHardInvincField = typeof(PlayerStatsManager).GetField("hardInvincibility", AllFlags);
                 _statsHealthMaxBf = typeof(PlayerStatsManager).GetField("<HealthMax>k__BackingField", AllFlags);
                 _statsHealthBf = typeof(PlayerStatsManager).GetField("<Health>k__BackingField", AllFlags);
@@ -343,7 +446,61 @@ namespace CupheadCoop
                 _lvlWepUpdateAimMethod = typeof(LevelPlayerWeaponManager).GetMethod("UpdateAim", AllFlags);
                 _lvlWepStartBasicMethod = typeof(LevelPlayerWeaponManager).GetMethod("StartBasic", AllFlags);
                 _lvlWepEndBasicMethod = typeof(LevelPlayerWeaponManager).GetMethod("EndBasic", AllFlags);
+
                 _planeWepCurrentField = typeof(PlanePlayerWeaponManager).GetField("currentWeapon", AllFlags);
+                _planeWepStatesProp = typeof(PlanePlayerWeaponManager).GetProperty("states", AllFlags);
+                _planeWepStartMethod = typeof(PlanePlayerWeaponManager).GetMethod("Start", AllFlags);
+                _planeWepStateProp = typeof(PlanePlayerWeaponManager).GetProperty("state", AllFlags);
+                if (_planeWepStateProp != null)
+                    _boxedPlaneWepReady = Enum.ToObject(_planeWepStateProp.PropertyType, 1);
+                _planeWepSwitchMethod = typeof(PlanePlayerWeaponManager).GetMethod("SwitchWeapon", AllFlags);
+                _planeWepStartBasicMethod = typeof(PlanePlayerWeaponManager).GetMethod("StartBasic", AllFlags);
+                _planeWepEndBasicMethod = typeof(PlanePlayerWeaponManager).GetMethod("EndBasic", AllFlags);
+                _planeWepSuperField = typeof(PlanePlayerWeaponManager).GetField("super", AllFlags);
+                _planeWepChaliceSuperField = typeof(PlanePlayerWeaponManager).GetField("chaliceSuper", AllFlags);
+                _planeAnimShrinkStateField = typeof(PlanePlayerAnimationController).GetField("<ShrinkState>k__BackingField", AllFlags);
+
+                _arcExplosionDealerField = typeof(WeaponArcProjectileExplosion).GetField("damageDealer", AllFlags);
+                _exploderExplosionDealerField = typeof(WeaponExploderProjectileExplosion).GetField("damageDealer", AllFlags);
+                _exploderExplosionWeaponField = typeof(WeaponExploderProjectileExplosion).GetField("weapon", AllFlags);
+                _abstractLvlWepPlayerField = typeof(AbstractLevelWeapon).GetField("player", AllFlags);
+                _planeBombExplosionDealerField = typeof(PlaneWeaponBombExplosion).GetField("damageDealer", AllFlags);
+
+                _platEnemyHpBf = typeof(AbstractPlatformingLevelEnemy).GetField("<Health>k__BackingField", AllFlags);
+                _platEnemyStartedBf = typeof(AbstractPlatformingLevelEnemy).GetField("<_started>k__BackingField", AllFlags);
+                _platEnemyDieMethod = typeof(AbstractPlatformingLevelEnemy).GetMethod("Die", AllFlags);
+                _platEnemyOnStartMethod = typeof(AbstractPlatformingLevelEnemy).GetMethod("OnStart", AllFlags);
+                _carrotHpField = typeof(VeggiesLevelCarrotHomingProjectile).GetField("health", AllFlags);
+                _carrotDieMethod = typeof(VeggiesLevelCarrotHomingProjectile).GetMethod("Die", AllFlags);
+                _spawnerStartedField = typeof(PlatformingLevelEnemySpawner).GetField("started", AllFlags);
+                _spawnerEndedField = typeof(PlatformingLevelEnemySpawner).GetField("ended", AllFlags);
+                _spawnerStartMethod = typeof(PlatformingLevelEnemySpawner).GetMethod("StartSpawning", AllFlags);
+                _spawnerEndMethod = typeof(PlatformingLevelEnemySpawner).GetMethod("EndSpawning", AllFlags);
+
+                _pdInventoriesField = typeof(PlayerData).GetField("inventories", AllFlags);
+                if (_pdInventoriesField != null)
+                {
+                    Type invsType = _pdInventoriesField.FieldType;
+                    _invsP1Field = invsType.GetField("playerOne", AllFlags);
+                    _invsP2Field = invsType.GetField("playerTwo", AllFlags);
+                    if (_invsP1Field != null)
+                    {
+                        Type invType = _invsP1Field.FieldType;
+                        _invWepsField = invType.GetField("_weapons", AllFlags);
+                        _invSupsField = invType.GetField("_supers", AllFlags);
+                        _invChmsField = invType.GetField("_charms", AllFlags);
+                    }
+                }
+
+                _dlgConvActiveField = typeof(DialogueInteractionPoint).GetField("conversationIsActive", AllFlags);
+                _dlgP1PosField = typeof(DialogueInteractionPoint).GetField("playerOneDialoguePosition", AllFlags);
+                _dlgP2PosField = typeof(DialogueInteractionPoint).GetField("playerTwoDialoguePosition", AllFlags);
+
+                _robotPartHealthArrField = typeof(RobotLevelRobotBodyPart).GetField("currentHealth", AllFlags);
+                _robotPartCurrentField = typeof(RobotLevelRobotBodyPart).GetField("current", AllFlags);
+                _damageReceiverOnDamageTakenField = typeof(DamageReceiver).GetField("OnDamageTaken", AllFlags);
+                _levelTimelineBf = typeof(Level).GetField("<timeline>k__BackingField", AllFlags);
+                _baronessPropsField = typeof(BaronessLevel).GetField("properties", AllFlags);
 
                 _motorGroundedBf = typeof(LevelPlayerMotor).GetField("<Grounded>k__BackingField", AllFlags);
                 _motorLockedBf = typeof(LevelPlayerMotor).GetField("<Locked>k__BackingField", AllFlags);
@@ -420,7 +577,7 @@ namespace CupheadCoop
             if (_transport.Role == CoopRole.Host)
             {
                 _sessionEpoch++;
-                _currentRngSeed = (Math.Abs(Environment.TickCount ^ 0x5A17C9) & 0x007FFFFF) | 1;
+                _currentRngSeed = NormalizeRngSeed(Environment.TickCount ^ 0x5A17C9);
                 UnityEngine.Random.InitState(_currentRngSeed);
             }
 
@@ -529,6 +686,12 @@ namespace CupheadCoop
             _isRemoteEquipMenuOpen = false;
             _wasLocalEquipMenuOpen = false;
             _lastRemotePlayerTick = 0;
+            _lastRemoteBossSyncTick = 0;
+            _syncedRngForLevelInstanceId = 0;
+            _remoteReadyForLevelId = -1;
+            _remoteReadyForSeq = -1;
+            _levelReadyGateSeq = -1;
+            _levelReadyGoSentForCurrentSeq = false;
             _hasRemoteLevelTarget = false;
             _hasRemoteMapTarget = false;
             _hasPrevLocalLevelPos = false;
@@ -643,15 +806,23 @@ namespace CupheadCoop
             _killedEnemyKeys.Clear();
             _clientEnemyLastReportedHp.Clear();
             _neutralizedRemoteProjectiles.Clear();
+            _knownLocalProjectiles.Clear();
             _hookedDamageReceivers.Clear();
             _cachedEnemyReceivers.Clear();
+            _cachedEnemyReceiverById.Clear();
+            _nextDamageMissRefreshTime = 0f;
             _cachedDialoguePoints = null;
             _nextDialogueCacheRefreshTime = 0f;
             _cachedLevelSpawners = null;
             _cachedPlatformingEnemies = null;
             _nextPlatEnemiesRefreshTime = 0f;
             _cachedBossEntities.Clear();
+            _bossEntitiesCachePopulated = false;
             _nextBossEntitiesRefreshTime = 0f;
+            _cachedCarrotProjectiles = null;
+            _nextCarrotProjectilesRefreshTime = 0f;
+            _cachedVeggiesOnion = null;
+            _nextVeggiesOnionRefreshTime = 0f;
             _cachedMausoleumGhosts = null;
             _nextMausoleumGhostsRefreshTime = 0f;
             _nextMapBoatmanCheckTime = 0f;
@@ -661,6 +832,12 @@ namespace CupheadCoop
             _clientEnemySmoothTargets.Clear();
             _hasPrevLocalLevelPos = false;
             _lastRemotePlayerTick = 0;
+            _lastRemoteBossSyncTick = 0;
+            _syncedRngForLevelInstanceId = 0;
+            _rngSyncCountForCurrentLevel = 0;
+            _levelReadySentCountForCurrentLevel = 0;
+            _levelReadyGoSentForCurrentSeq = false;
+            _levelReadyGateSeq = -1;
             _hasRemoteLevelTarget = false;
             _hasRemoteMapTarget = false;
             _consecutiveRemoteNotShootingPackets = 0;
@@ -681,6 +858,8 @@ namespace CupheadCoop
             _lastHostBossCurrentHealth = -1f;
             _lastHostBossStateIndex = 0;
             _lastSentBossPropertiesHp = -1f;
+            _preGateBossHpActive = false;
+            _preGateSubHpOwner = null;
             _wasLocalPauseGuiOpen = false;
             _isPausedByPauseSync = false;
             _wasLocalEquipMenuOpen = false;
@@ -692,7 +871,11 @@ namespace CupheadCoop
             _isRemoteMapStartUiOpen = false;
             _remoteMapStartUiKind = 0;
             _lastSentMapStartUiKind = 0;
-            _remoteReadyForLevelId = -1;
+            if (Level.Current == null || _remoteReadyForLevelId != (int)Level.Current.CurrentLevel || _remoteReadyForSeq != _sceneLoadSequence)
+            {
+                _remoteReadyForLevelId = -1;
+                _remoteReadyForSeq = -1;
+            }
             _lastRemoteMapFacingX = 0;
             _lastRemoteMapFacingY = -1;
             SetIgnoreRemoteDeathWindow(2.5f);
@@ -740,7 +923,9 @@ namespace CupheadCoop
 
                     _lastSyncedScene = sceneName;
                     _sceneLoadSequence++;
-                    _currentRngSeed = (Math.Abs(Environment.TickCount ^ (sceneName.GetHashCode() + _sceneLoadSequence)) & 0x007FFFFF) | 1;
+                    _remoteReadyForLevelId = -1;
+                    _remoteReadyForSeq = -1;
+                    _currentRngSeed = NormalizeRngSeed(Environment.TickCount ^ (sceneName.GetHashCode() + _sceneLoadSequence));
                     UnityEngine.Random.InitState(_currentRngSeed);
 
                     int diffMode = Level.Current != null ? (int)Level.Current.mode : (int)Level.CurrentMode;
@@ -751,7 +936,13 @@ namespace CupheadCoop
 
             if (Level.Current != null && !IsMenuOrMapScene(sceneName))
             {
-                SynchronizeBossPropertiesRng(_currentRngSeed);
+                ResetSceneEndTransitionDelay();
+                bool waitingForHostSeedOnClientRequest = (_transport.Role == CoopRole.Client)
+                    && (_clientInitiatedReload || (!string.IsNullOrEmpty(_lastClientRequestedScene) && _lastClientRequestedScene == sceneName));
+                if (!waitingForHostSeedOnClientRequest)
+                {
+                    SynchronizeBossPropertiesRng(_currentRngSeed);
+                }
                 BeginLevelReadyGate((int)Level.Current.CurrentLevel);
             }
             else
@@ -822,28 +1013,48 @@ namespace CupheadCoop
             ConfigureLocalAndRemoteInputs();
             EnsureLevelHooks();
             UpdateLevelReadyGate();
-            MonitorPauseSync();
-            MonitorEquipMenuSync();
-            MonitorShopSceneSync();
-            MonitorActiveDialoguesAndInteractions(_localTick == 2 || _localTick % 120 == 0);
-            MonitorMapLevelSelectSync();
+
+            bool isActiveBossCombat = (Level.Current != null)
+                && !(Level.Current is PlatformingLevel)
+                && !(Level.Current is MausoleumLevel)
+                && Map.Current == null
+                && ShopScene.Current == null
+                && AbstractEquipUI.Current == null;
+
+            // Scan interactive entities once right after scene entry, and periodically outside active boss combat
+            if (_localTick == 2 || (!isActiveBossCombat && _localTick % 120 == 0))
+            {
+                MonitorActiveDialoguesAndInteractions(true);
+            }
 
             // Periodic checks every 15 ticks (~0.25s)
             if (_localTick % 15 == 0)
             {
                 SendLocalLoadout(false);
-                MirrorAndSyncPlayerInventories(false);
-                MonitorLevelCoins();
-                MonitorMapDjimmiWish();
+                if (!isActiveBossCombat)
+                {
+                    MirrorAndSyncPlayerInventories(false);
+                }
+                if (Level.Current is PlatformingLevel)
+                {
+                    MonitorLevelCoins();
+                }
+                if (Map.Current != null)
+                {
+                    MonitorMapDjimmiWish();
+                }
             }
 
-            // Per-tick gameplay monitors (flush outbound EntityDamageSync FIRST before snapshot monitors!)
+            // Per-tick gameplay monitors (batch outbound EntityDamageSync over 3 ticks = 20 Hz on dedicated Steam Channel 2)
             NeutralizeRemotePuppetProjectiles(false);
-            if (_localTick % 12 == 0)
+            if (_localTick % 30 == 0)
             {
                 HookEnemyDamageReceivers();
             }
-            FlushPendingOutboundEntityDamage();
+            if (_localTick % 3 == 0)
+            {
+                FlushPendingOutboundEntityDamage();
+            }
             MonitorDeathEffectsAndRevives();
             MonitorKingDiceBoard();
             MonitorMausoleumLevel();
@@ -859,8 +1070,33 @@ namespace CupheadCoop
         }
 
         // =====================================================================
-        // 1. LEVEL READY GATE (Symmetric Level-Start Barrier)
+        // 1. LEVEL READY GATE (Strict 2-Phase Symmetric Level-Start Barrier)
         // =====================================================================
+
+        private void SendLevelReadyPacket(int levelId, bool isGo)
+        {
+            if (!_transport.IsConnected)
+                return;
+
+            byte flagsAndId = (byte)GetLocalPlayerId();
+            if (isGo)
+            {
+                flagsAndId |= CoopProtocol.LevelReadyGoFlag;
+            }
+
+            float seedVal = (_transport.Role == CoopRole.Host)
+                ? (float)NormalizeRngSeed(_currentRngSeed)
+                : 0f;
+
+            byte[] readyPkt = CoopProtocol.BuildLevelEvent(
+                LevelEventType.LevelReady,
+                flagsAndId,
+                (float)_sceneLoadSequence,
+                seedVal,
+                levelId);
+            _transport.Send(readyPkt, true);
+            _levelReadySentCountForCurrentLevel++;
+        }
 
         public void BeginLevelReadyGate(int levelId)
         {
@@ -868,20 +1104,25 @@ namespace CupheadCoop
             if (!_transport.IsConnected || !_handshakeCompleted)
                 return;
 
+            ResetSceneEndTransitionDelay();
             _levelReadyGateLevelId = levelId;
+            _levelReadyGateSeq = _sceneLoadSequence;
             _levelReadyGateStartTime = Time.unscaledTime;
             _nextLevelReadyBroadcastTime = 0f;
+            _levelReadyGoSentForCurrentSeq = false;
+            _levelReadySentCountForCurrentLevel = 0;
 
-            if (_remoteReadyForLevelId == levelId)
+            bool sceneLoaderDone = !SceneLoader.Exists || !SceneLoader.CurrentlyLoading;
+            bool partnerAlreadyReady = (_remoteReadyForLevelId == levelId)
+                && (_remoteReadyForSeq == _sceneLoadSequence || _remoteReadyForSeq == 0);
+
+            if (sceneLoaderDone && partnerAlreadyReady)
             {
-                // Partner already finished loading this level; notify them and start immediately!
-                byte[] readyPkt = CoopProtocol.BuildLevelEvent(
-                    LevelEventType.LevelReady,
-                    (byte)GetLocalPlayerId(),
-                    _sceneLoadSequence,
-                    _transport.Role == CoopRole.Host ? (float)_currentRngSeed : 0f,
-                    levelId);
-                _transport.Send(readyPkt, true);
+                if (_transport.Role == CoopRole.Host && !_levelReadyGoSentForCurrentSeq)
+                {
+                    _levelReadyGoSentForCurrentSeq = true;
+                    SendLevelReadyPacket(levelId, true);
+                }
                 ReleaseLevelReadyGate();
                 return;
             }
@@ -893,12 +1134,12 @@ namespace CupheadCoop
                 _gatePausedGameplay = true;
             }
             CupheadTime.GlobalSpeed = 0f;
-            if (!SceneLoader.Exists || !SceneLoader.CurrentlyLoading)
+            if (sceneLoaderDone)
             {
                 Time.timeScale = 0f;
                 _gateFrozeTimeScale = true;
             }
-            CupheadCoopBootstrapper.Log("LevelReadyGate active for level " + (Levels)levelId + " (waiting for partner to finish loading).");
+            CupheadCoopBootstrapper.Log("LevelReadyGate active for level " + (Levels)levelId + " (seq=" + _sceneLoadSequence + ", waiting for partner to finish loading).");
         }
 
         private void RestoreGateTimeScaleIfFrozen()
@@ -912,23 +1153,7 @@ namespace CupheadCoop
 
         private void UpdateLevelReadyGate()
         {
-            if (Level.Current != null && _transport.IsConnected)
-            {
-                int currentLvlId = (int)Level.Current.CurrentLevel;
-                bool keepBroadcastingAfterRelease = _levelReadyGateStartTime > 0f && (Time.unscaledTime - _levelReadyGateStartTime) < 2.5f;
-                if (Time.unscaledTime >= _nextLevelReadyBroadcastTime && (_waitingAtLevelReadyGate || keepBroadcastingAfterRelease || _nextLevelReadyBroadcastTime == 0f))
-                {
-                    _nextLevelReadyBroadcastTime = Time.unscaledTime + 0.35f;
-                    byte[] readyPkt = CoopProtocol.BuildLevelEvent(
-                        LevelEventType.LevelReady,
-                        (byte)GetLocalPlayerId(),
-                        _sceneLoadSequence,
-                        _transport.Role == CoopRole.Host ? (float)_currentRngSeed : 0f,
-                        currentLvlId);
-                    _transport.Send(readyPkt, true);
-                }
-            }
-
+            // v1.3.5: Zero post-release broadcasts! Stop all LevelReady sends once the gate is released.
             if (!_waitingAtLevelReadyGate)
                 return;
 
@@ -938,13 +1163,34 @@ namespace CupheadCoop
                 return;
             }
 
+            ResetSceneEndTransitionDelay();
             int activeLvlId = (int)Level.Current.CurrentLevel;
-            bool partnerReady = (_remoteReadyForLevelId == activeLvlId);
+            int expectedSeq = _levelReadyGateSeq > 0 ? _levelReadyGateSeq : _sceneLoadSequence;
+            bool sceneLoaderDone = !SceneLoader.Exists || !SceneLoader.CurrentlyLoading;
+            bool partnerReady = (_remoteReadyForLevelId == activeLvlId)
+                && (_remoteReadyForSeq == expectedSeq || _remoteReadyForSeq == 0);
             bool timedOut = (Time.unscaledTime - _levelReadyGateStartTime) >= 8.0f;
 
-            if (partnerReady || timedOut)
+            // Phase 1 (Client): ONLY send LevelReady(seq) AFTER !SceneLoader.CurrentlyLoading while waiting
+            if (sceneLoaderDone && _transport.Role == CoopRole.Client && !partnerReady && !timedOut && _transport.IsConnected)
             {
-                CupheadCoopBootstrapper.Log("LevelReadyGate released for " + Level.Current.CurrentLevel + " (partnerReady=" + partnerReady + ", timedOut=" + timedOut + ").");
+                if (Time.unscaledTime >= _nextLevelReadyBroadcastTime)
+                {
+                    _nextLevelReadyBroadcastTime = Time.unscaledTime + 0.5f;
+                    SendLevelReadyPacket(activeLvlId, false);
+                }
+            }
+
+            // Phase 2: Release strictly once BOTH local SceneLoader is done AND partner is ready (or timeout)
+            if ((sceneLoaderDone && partnerReady) || timedOut)
+            {
+                if (_transport.Role == CoopRole.Host && !_levelReadyGoSentForCurrentSeq && _transport.IsConnected)
+                {
+                    _levelReadyGoSentForCurrentSeq = true;
+                    SendLevelReadyPacket(activeLvlId, true);
+                }
+                CupheadCoopBootstrapper.Log("LevelReadyGate released for " + Level.Current.CurrentLevel
+                    + " (seq=" + _sceneLoadSequence + ", partnerReady=" + partnerReady + ", timedOut=" + timedOut + ").");
                 ReleaseLevelReadyGate();
                 return;
             }
@@ -964,7 +1210,6 @@ namespace CupheadCoop
                 CupheadTime.GlobalSpeed = 0f;
             }
 
-            bool sceneLoaderDone = !SceneLoader.Exists || !SceneLoader.CurrentlyLoading;
             if (sceneLoaderDone && Time.timeScale != 0f)
             {
                 Time.timeScale = 0f;
@@ -974,23 +1219,13 @@ namespace CupheadCoop
 
         public void ReleaseLevelReadyGate()
         {
-            bool wasWaiting = _waitingAtLevelReadyGate;
             _waitingAtLevelReadyGate = false;
             RestoreGateTimeScaleIfFrozen();
             SetIgnoreRemoteDeathWindow(2.0f);
             if (Level.Current != null)
             {
+                // Internally guarded by _syncedRngForLevelInstanceId and !Level.Current.Started
                 SynchronizeBossPropertiesRng(_currentRngSeed);
-                if (wasWaiting && _transport.IsConnected)
-                {
-                    byte[] readyPkt = CoopProtocol.BuildLevelEvent(
-                        LevelEventType.LevelReady,
-                        (byte)GetLocalPlayerId(),
-                        _sceneLoadSequence,
-                        _transport.Role == CoopRole.Host ? (float)_currentRngSeed : 0f,
-                        (int)Level.Current.CurrentLevel);
-                    _transport.Send(readyPkt, true);
-                }
             }
             if (_gatePausedGameplay || (!_isPausedByPauseSync && !_wasLocalPauseGuiOpen && PauseManager.state == PauseManager.State.Paused))
             {
@@ -1020,31 +1255,46 @@ namespace CupheadCoop
         /// <summary>
         /// Ensures Level.Current.properties (whose State constructors run in Level.Awake() before OnSceneLoaded)
         /// has identical attack patterns[] and patternIndex across both Host and Client, and resets PlayerManager.currentId.
-        /// Also deterministically normalizes Mausoleum wave strings so ghost spawns match across Host and Client.
+        /// v1.3.5: Guarded by _syncedRngForLevelInstanceId and !Level.Current.Started so it runs AT MOST ONCE per level load
+        /// (never re-runs mid-fight to scramble Client patternIndex or cause Guest GC storms).
         /// </summary>
-        public bool SynchronizeBossPropertiesRng(int seed)
+        public bool SynchronizeBossPropertiesRng(int seed, bool force = false)
         {
-            _currentRngSeed = (Math.Abs(seed) & 0x007FFFFF) | 1;
+            _currentRngSeed = NormalizeRngSeed(seed);
+
+            if (Level.Current == null)
+            {
+                UnityEngine.Random.InitState(_currentRngSeed);
+                return false;
+            }
+
+            int lvlInstId = Level.Current.GetInstanceID();
+            if (!force)
+            {
+                if (Level.Current.Started || _syncedRngForLevelInstanceId == lvlInstId)
+                    return false;
+            }
+
             UnityEngine.Random.InitState(_currentRngSeed);
 
             try
             {
-                FieldInfo curIdField = typeof(PlayerManager).GetField("currentId", AllFlags);
-                if (curIdField != null)
+                EnsureFastReflectionHandles();
+                if (_playerManagerCurrentIdField != null)
                 {
-                    curIdField.SetValue(null, PlayerId.PlayerOne);
+                    _playerManagerCurrentIdField.SetValue(null, PlayerId.PlayerOne);
                 }
             }
             catch { }
-
-            if (Level.Current == null)
-                return false;
 
             try
             {
                 FieldInfo propsField = GetFieldInHierarchy(Level.Current.GetType(), "properties");
                 if (propsField == null)
+                {
+                    _syncedRngForLevelInstanceId = lvlInstId;
                     return false;
+                }
 
                 object existingProps = propsField.GetValue(Level.Current);
                 if (existingProps == null)
@@ -1099,6 +1349,8 @@ namespace CupheadCoop
                     }
                 }
 
+                _syncedRngForLevelInstanceId = lvlInstId;
+                _rngSyncCountForCurrentLevel++;
                 UnityEngine.Random.InitState(_currentRngSeed ^ 0x3C6EF35F);
                 return true;
             }
@@ -2375,10 +2627,20 @@ namespace CupheadCoop
                 _bossCurrentHealthBackingField = GetFieldInHierarchy(propsType, "<CurrentHealth>k__BackingField");
                 _bossTotalHealthField = GetFieldInHierarchy(propsType, "TotalHealth");
                 _bossDealDamageMethod = propsType.GetMethod("DealDamage", AllFlags, null, new Type[] { typeof(float) }, null);
-                _bossDealDamageToNextNamedStateMethod = propsType.GetMethod("DealDamageToNextNamedState", AllFlags);
                 _bossGetNextStateHealthTriggerMethod = propsType.GetMethod("GetNextStateHealthTrigger", AllFlags);
                 _bossWinInstantlyMethod = propsType.GetMethod("WinInstantly", AllFlags);
                 _bossStateIndexField = GetFieldInHierarchy(propsType, "stateIndex");
+                _bossStatesArrayField = GetFieldInHierarchy(propsType, "states");
+                _bossOnStateChangeField = GetFieldInHierarchy(propsType, "OnStateChange");
+                _bossStateHealthTriggerField = null;
+                if (_bossStatesArrayField != null && _bossStatesArrayField.FieldType.IsArray)
+                {
+                    Type elemType = _bossStatesArrayField.FieldType.GetElementType();
+                    if (elemType != null)
+                    {
+                        _bossStateHealthTriggerField = GetFieldInHierarchy(elemType, "healthTrigger");
+                    }
+                }
 
                 if (_bossCurrentHealthProp != null && _bossDealDamageMethod != null)
                 {
@@ -2437,6 +2699,137 @@ namespace CupheadCoop
             }
         }
 
+        private float ComputeClientMinAllowedBossHealth()
+        {
+            float minAllowedHp = 1f;
+            int localStateIdx = GetBossPropertiesStateIndex();
+            if (localStateIdx >= _lastHostBossStateIndex)
+            {
+                float nextTriggerHp = GetBossNextPhaseTriggerHealth();
+                if (nextTriggerHp > 1f)
+                {
+                    minAllowedHp = Mathf.Max(minAllowedHp, nextTriggerHp + 0.5f);
+                }
+            }
+            return minAllowedHp;
+        }
+
+        /// <summary>
+        /// Advances an AbstractLevelProperties object strictly 1 stateIndex step at a time up to hostStateIdx,
+        /// placing CurrentHealth cleanly below each step's healthTrigger while strictly >= 1f so States.Generic
+        /// phases are never skipped and WinInstantly() is never triggered prematurely before LevelWin.
+        /// </summary>
+        public static bool AdvanceBossPropertiesStateIndex(
+            object propsObj,
+            int hostStateIdx,
+            float hostHp,
+            FieldInfo stateIndexField,
+            FieldInfo statesArrayField,
+            FieldInfo totalHealthField,
+            FieldInfo currentHealthBackingField,
+            FieldInfo onStateChangeField,
+            FieldInfo stateHealthTriggerField)
+        {
+            if (propsObj == null || stateIndexField == null || statesArrayField == null)
+                return false;
+
+            bool advanced = false;
+            try
+            {
+                Array states = statesArrayField.GetValue(propsObj) as Array;
+                if (states == null || states.Length == 0)
+                    return false;
+
+                int targetIdx = Mathf.Clamp(hostStateIdx, 0, states.Length - 1);
+                int localStateIdx = (int)stateIndexField.GetValue(propsObj);
+                if (localStateIdx >= targetIdx)
+                    return false;
+
+                float totalHp = totalHealthField != null ? (float)totalHealthField.GetValue(propsObj) : 0f;
+
+                while (localStateIdx < targetIdx)
+                {
+                    int nextIdx = localStateIdx + 1;
+                    object nextStateObj = states.GetValue(nextIdx);
+
+                    if (currentHealthBackingField != null && totalHp > 0f && nextStateObj != null && stateHealthTriggerField != null)
+                    {
+                        float nextTriggerFrac = (float)stateHealthTriggerField.GetValue(nextStateObj);
+                        float nextTriggerHp = nextTriggerFrac * totalHp;
+
+                        float lowerFloorHp = 1f;
+                        if (nextIdx + 1 < states.Length)
+                        {
+                            object followingStateObj = states.GetValue(nextIdx + 1);
+                            if (followingStateObj != null)
+                            {
+                                float followingFrac = (float)stateHealthTriggerField.GetValue(followingStateObj);
+                                float followingHp = followingFrac * totalHp;
+                                if (followingHp > 0f)
+                                {
+                                    lowerFloorHp = Mathf.Max(1f, followingHp + 0.5f);
+                                }
+                            }
+                        }
+
+                        float desiredHp;
+                        if (nextIdx == targetIdx && hostHp >= 1f)
+                        {
+                            float upperCap = nextTriggerHp > lowerFloorHp ? (nextTriggerHp - 0.05f) : lowerFloorHp;
+                            desiredHp = Mathf.Clamp(hostHp, lowerFloorHp, Mathf.Max(lowerFloorHp, upperCap));
+                        }
+                        else
+                        {
+                            float belowTrigger = nextTriggerHp - 0.25f;
+                            if (belowTrigger < lowerFloorHp)
+                            {
+                                belowTrigger = (nextTriggerHp + lowerFloorHp) * 0.5f;
+                            }
+                            desiredHp = Mathf.Max(1f, belowTrigger);
+                        }
+
+                        currentHealthBackingField.SetValue(propsObj, desiredHp);
+                    }
+
+                    stateIndexField.SetValue(propsObj, nextIdx);
+                    localStateIdx = nextIdx;
+                    advanced = true;
+
+                    if (onStateChangeField != null)
+                    {
+                        Action onStateChange = onStateChangeField.GetValue(propsObj) as Action;
+                        if (onStateChange != null)
+                        {
+                            onStateChange();
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                CupheadCoopBootstrapper.Log("AdvanceBossPropertiesStateIndex warning: " + ex.Message);
+            }
+            return advanced;
+        }
+
+        public static bool AdvanceBossPropertiesStateIndexForTest(object propsObj, int hostStateIdx, float hostHp)
+        {
+            if (propsObj == null)
+                return false;
+            Type propsType = propsObj.GetType();
+            FieldInfo stateIdxF = GetFieldInHierarchy(propsType, "stateIndex");
+            FieldInfo statesF = GetFieldInHierarchy(propsType, "states");
+            FieldInfo totalHpF = GetFieldInHierarchy(propsType, "TotalHealth");
+            FieldInfo curHpBf = GetFieldInHierarchy(propsType, "<CurrentHealth>k__BackingField");
+            FieldInfo onChangeF = GetFieldInHierarchy(propsType, "OnStateChange");
+            FieldInfo trigF = null;
+            if (statesF != null && statesF.FieldType.IsArray && statesF.FieldType.GetElementType() != null)
+            {
+                trigF = GetFieldInHierarchy(statesF.FieldType.GetElementType(), "healthTrigger");
+            }
+            return AdvanceBossPropertiesStateIndex(propsObj, hostStateIdx, hostHp, stateIdxF, statesF, totalHpF, curHpBf, onChangeF, trigF);
+        }
+
         public bool SyncClientBossPhaseIndex(int hostStateIdx, float hostHp)
         {
             if (hostStateIdx > _lastHostBossStateIndex)
@@ -2444,29 +2837,19 @@ namespace CupheadCoop
                 _lastHostBossStateIndex = hostStateIdx;
             }
 
-            if (!EnsureBossProperties() || _bossDealDamageToNextNamedStateMethod == null)
+            if (!EnsureBossProperties())
                 return false;
 
-            bool advanced = false;
-            try
-            {
-                int localStateIdx = GetBossPropertiesStateIndex();
-                int guard = 0;
-                while (localStateIdx < hostStateIdx && guard++ < 8)
-                {
-                    _bossDealDamageToNextNamedStateMethod.Invoke(_cachedBossProps, null);
-                    int nextIdx = GetBossPropertiesStateIndex();
-                    if (nextIdx <= localStateIdx)
-                        break;
-                    localStateIdx = nextIdx;
-                    advanced = true;
-                }
-            }
-            catch (Exception ex)
-            {
-                CupheadCoopBootstrapper.Log("SyncClientBossPhaseIndex warning: " + ex.Message);
-            }
-            return advanced;
+            return AdvanceBossPropertiesStateIndex(
+                _cachedBossProps,
+                hostStateIdx,
+                hostHp,
+                _bossStateIndexField,
+                _bossStatesArrayField,
+                _bossTotalHealthField,
+                _bossCurrentHealthBackingField,
+                _bossOnStateChangeField,
+                _bossStateHealthTriggerField);
         }
 
         private void MonitorBossHealthAndKnockoutGate()
@@ -2498,22 +2881,12 @@ namespace CupheadCoop
             }
             else if (_transport.Role == CoopRole.Client && !_hostConfirmedLevelWin && !Level.Current.Ending && !Level.Won)
             {
-                // Client Knockout & Phase Gate (Issue #4): prevent unconfirmed local bullets from killing the boss
-                // OR prematurely crossing a phase threshold before the Host confirms the phase transition!
+                // Client Knockout & Phase Gate (Issue #4 + v1.3.5 pre-gate backup): prevent unconfirmed local bullets
+                // from killing the boss OR prematurely crossing a phase threshold before Host confirmation!
                 if (EnsureBossProperties() && _bossCurrentHealthBackingField != null)
                 {
                     float localHp = GetBossPropertiesHealth();
-                    int localStateIdx = GetBossPropertiesStateIndex();
-                    float minAllowedHp = 1f;
-                    if (localStateIdx >= _lastHostBossStateIndex)
-                    {
-                        float nextTriggerHp = GetBossNextPhaseTriggerHealth();
-                        if (nextTriggerHp > 1f)
-                        {
-                            minAllowedHp = Mathf.Max(minAllowedHp, nextTriggerHp + 0.5f);
-                        }
-                    }
-
+                    float minAllowedHp = ComputeClientMinAllowedBossHealth();
                     if (localHp >= 0f && localHp < minAllowedHp)
                     {
                         float safeHp = _lastHostBossCurrentHealth > minAllowedHp ? _lastHostBossCurrentHealth : minAllowedHp;
@@ -2521,14 +2894,14 @@ namespace CupheadCoop
                     }
                 }
 
-                // Client Knockout Gate for final sub-HP boss entities (VeggiesLevelCarrot, TrainLevelEngineBoss)
-                // Uses cached _cachedBossEntities instead of 60Hz FindObjectsOfType on Guest!
-                if ((Level.Current is VeggiesLevel) || (Level.Current is TrainLevel))
+                // Client Knockout Gate for final sub-HP boss entities (VeggiesLevelCarrot, TrainLevelEngineBoss,
+                // TrainLevelLollipopGhoul on Easy, BaronessLevelCastle on Easy).
+                // v1.3.5: Uses _bossEntitiesCachePopulated so empty cache windows never bypass the 0.35s TTL!
+                if ((Level.Current is VeggiesLevel) || (Level.Current is TrainLevel) || (Level.Current is BaronessLevel))
                 {
-                    if (_cachedBossEntities.Count == 0 || Time.unscaledTime >= _nextBossEntitiesRefreshTime)
+                    if (!_bossEntitiesCachePopulated || Time.unscaledTime >= _nextBossEntitiesRefreshTime)
                     {
-                        List<MonoBehaviour> tmp = new List<MonoBehaviour>(16);
-                        CollectActiveBossEntities(tmp, false);
+                        CollectActiveBossEntities(_scratchBossEntities, false);
                     }
                     for (int i = 0; i < _cachedBossEntities.Count; i++)
                     {
@@ -2577,6 +2950,20 @@ namespace CupheadCoop
                             if (engines[i] != null)
                             {
                                 TryInvokeEntityDie(engines[i]);
+                            }
+                        }
+                    }
+                    if (Level.Current.mode == Level.Mode.Easy)
+                    {
+                        TrainLevelLollipopGhoul[] ghouls = UnityEngine.Object.FindObjectsOfType<TrainLevelLollipopGhoul>();
+                        if (ghouls != null)
+                        {
+                            for (int i = 0; i < ghouls.Length; i++)
+                            {
+                                if (ghouls[i] != null)
+                                {
+                                    TryInvokeEntityDie(ghouls[i]);
+                                }
                             }
                         }
                     }
@@ -2659,19 +3046,23 @@ namespace CupheadCoop
             bool snappedRemote = false;
             try
             {
+                bool isActiveNonMausoleumLevel = (Level.Current != null) && !(Level.Current is MausoleumLevel) && Map.Current == null;
                 if (scanAllEntities || _cachedDialoguePoints == null || Time.unscaledTime >= _nextDialogueCacheRefreshTime)
                 {
                     _cachedDialoguePoints = UnityEngine.Object.FindObjectsOfType<DialogueInteractionPoint>();
-                    _nextDialogueCacheRefreshTime = Time.unscaledTime + 0.5f;
+                    // During active boss fights with no dialogue points, back off TTL to 30s (0 scans during combat)
+                    bool noDialoguesInBossLevel = isActiveNonMausoleumLevel && (_cachedDialoguePoints == null || _cachedDialoguePoints.Length == 0);
+                    _nextDialogueCacheRefreshTime = Time.unscaledTime + (noDialoguesInBossLevel ? 30.0f : 0.5f);
                 }
                 DialogueInteractionPoint[] points = _cachedDialoguePoints;
                 if (points != null && points.Length > 0)
                 {
-                    FieldInfo convActiveField = typeof(DialogueInteractionPoint).GetField("conversationIsActive", AllFlags);
-                    FieldInfo p1PosField = typeof(DialogueInteractionPoint).GetField("playerOneDialoguePosition", AllFlags);
-                    FieldInfo p2PosField = typeof(DialogueInteractionPoint).GetField("playerTwoDialoguePosition", AllFlags);
-                    FieldInfo groundedBf = typeof(LevelPlayerMotor).GetField("<Grounded>k__BackingField", AllFlags);
-                    FieldInfo lockedBf = typeof(LevelPlayerMotor).GetField("<Locked>k__BackingField", AllFlags);
+                    EnsureFastReflectionHandles();
+                    FieldInfo convActiveField = _dlgConvActiveField;
+                    FieldInfo p1PosField = _dlgP1PosField;
+                    FieldInfo p2PosField = _dlgP2PosField;
+                    FieldInfo groundedBf = _motorGroundedBf;
+                    FieldInfo lockedBf = _motorLockedBf;
 
                     PlayerId localId = GetLocalPlayerId();
                     PlayerId remoteId = GetRemotePlayerId();
@@ -3911,36 +4302,33 @@ namespace CupheadCoop
 
             try
             {
-                PropertyInfo statesProp = typeof(PlanePlayerWeaponManager).GetProperty("states", AllFlags);
-                if (statesProp != null && statesProp.GetValue(wm, null) == null)
+                EnsureFastReflectionHandles();
+                if (_planeWepStatesProp != null && _planeWepStatesProp.GetValue(wm, null) == null)
                 {
-                    MethodInfo startMethod = typeof(PlanePlayerWeaponManager).GetMethod("Start", AllFlags);
-                    if (startMethod != null)
+                    if (_planeWepStartMethod != null)
                     {
-                        startMethod.Invoke(wm, null);
+                        _planeWepStartMethod.Invoke(wm, null);
                     }
                 }
 
-                FieldInfo cwField = typeof(PlanePlayerWeaponManager).GetField("currentWeapon", AllFlags);
-                if (cwField != null)
+                if (_planeWepCurrentField != null)
                 {
-                    Weapon curWep = (Weapon)cwField.GetValue(wm);
+                    Weapon curWep = (Weapon)_planeWepCurrentField.GetValue(wm);
                     if (curWep == Weapon.None || (int)curWep == 0)
                     {
                         PlanePlayerController p = wm.GetComponent<PlanePlayerController>();
                         bool isChalice = (p != null && p.stats != null && p.stats.isChalice);
                         Weapon defaultPlaneWep = isChalice ? Weapon.plane_chalice_weapon_3way : Weapon.plane_weapon_peashot;
-                        cwField.SetValue(wm, defaultPlaneWep);
+                        _planeWepCurrentField.SetValue(wm, defaultPlaneWep);
                     }
                 }
 
-                PropertyInfo stateProp = typeof(PlanePlayerWeaponManager).GetProperty("state", AllFlags);
-                if (stateProp != null)
+                if (_planeWepStateProp != null && _boxedPlaneWepReady != null)
                 {
-                    int curState = Convert.ToInt32(stateProp.GetValue(wm, null));
+                    int curState = Convert.ToInt32(_planeWepStateProp.GetValue(wm, null));
                     if (curState == 0) // Inactive = 0 -> Ready = 1
                     {
-                        stateProp.SetValue(wm, Enum.ToObject(stateProp.PropertyType, 1), null);
+                        _planeWepStateProp.SetValue(wm, _boxedPlaneWepReady, null);
                     }
                 }
             }
@@ -4693,38 +5081,27 @@ namespace CupheadCoop
                 if (!PlayerData.Initialized || PlayerData.Data == null)
                     return;
 
-                FieldInfo invsField = typeof(PlayerData).GetField("inventories", AllFlags);
-                if (invsField == null)
+                EnsureFastReflectionHandles();
+                if (_pdInventoriesField == null || _invsP1Field == null || _invsP2Field == null)
+                    return;
+                if (_invWepsField == null || _invSupsField == null || _invChmsField == null)
                     return;
 
-                object inventories = invsField.GetValue(PlayerData.Data);
+                object inventories = _pdInventoriesField.GetValue(PlayerData.Data);
                 if (inventories == null)
                     return;
 
-                Type invsType = inventories.GetType();
-                FieldInfo p1Field = invsType.GetField("playerOne", AllFlags);
-                FieldInfo p2Field = invsType.GetField("playerTwo", AllFlags);
-                if (p1Field == null || p2Field == null)
-                    return;
-
-                object invP1 = p1Field.GetValue(inventories);
-                object invP2 = p2Field.GetValue(inventories);
+                object invP1 = _invsP1Field.GetValue(inventories);
+                object invP2 = _invsP2Field.GetValue(inventories);
                 if (invP1 == null || invP2 == null)
                     return;
 
-                Type invType = invP1.GetType();
-                FieldInfo wepsField = invType.GetField("_weapons", AllFlags);
-                FieldInfo supsField = invType.GetField("_supers", AllFlags);
-                FieldInfo chmsField = invType.GetField("_charms", AllFlags);
-                if (wepsField == null || supsField == null || chmsField == null)
-                    return;
-
-                IList w1 = wepsField.GetValue(invP1) as IList;
-                IList w2 = wepsField.GetValue(invP2) as IList;
-                IList s1 = supsField.GetValue(invP1) as IList;
-                IList s2 = supsField.GetValue(invP2) as IList;
-                IList c1 = chmsField.GetValue(invP1) as IList;
-                IList c2 = chmsField.GetValue(invP2) as IList;
+                IList w1 = _invWepsField.GetValue(invP1) as IList;
+                IList w2 = _invWepsField.GetValue(invP2) as IList;
+                IList s1 = _invSupsField.GetValue(invP1) as IList;
+                IList s2 = _invSupsField.GetValue(invP2) as IList;
+                IList c1 = _invChmsField.GetValue(invP1) as IList;
+                IList c2 = _invChmsField.GetValue(invP2) as IList;
 
                 int p1ItemsBefore = (w1 != null ? w1.Count : 0) + (s1 != null ? s1.Count : 0) + (c1 != null ? c1.Count : 0);
 
@@ -5105,7 +5482,13 @@ namespace CupheadCoop
 
         private static bool IsFinalSubHpBossEntity(Component comp)
         {
-            return (comp is VeggiesLevelCarrot) || (comp is TrainLevelEngineBoss);
+            if (comp is VeggiesLevelCarrot || comp is TrainLevelEngineBoss)
+                return true;
+            if (comp is TrainLevelLollipopGhoul)
+                return Level.Current != null && Level.Current.mode == Level.Mode.Easy;
+            if (comp is BaronessLevelCastle)
+                return Level.Current != null && Level.Current.mode == Level.Mode.Easy;
+            return false;
         }
 
         public static bool TryReadEntitySubHp(Component comp, out float hp)
@@ -5118,6 +5501,27 @@ namespace CupheadCoop
             {
                 hp = plat.Dead ? 0f : plat.Health;
                 return true;
+            }
+
+            RobotLevelRobotBodyPart robotPart = comp as RobotLevelRobotBodyPart;
+            if (robotPart != null)
+            {
+                EnsureFastReflectionHandles();
+                if (_robotPartHealthArrField != null && _robotPartCurrentField != null)
+                {
+                    try
+                    {
+                        float[] arr = _robotPartHealthArrField.GetValue(robotPart) as float[];
+                        int idx = Convert.ToInt32(_robotPartCurrentField.GetValue(robotPart));
+                        if (arr != null && idx >= 0 && idx < arr.Length)
+                        {
+                            hp = arr[idx];
+                            return true;
+                        }
+                    }
+                    catch { }
+                }
+                return false;
             }
 
             FieldInfo fi = GetCachedSubHpField(comp.GetType());
@@ -5140,11 +5544,32 @@ namespace CupheadCoop
             AbstractPlatformingLevelEnemy plat = comp as AbstractPlatformingLevelEnemy;
             if (plat != null)
             {
-                FieldInfo platHpBf = typeof(AbstractPlatformingLevelEnemy).GetField("<Health>k__BackingField", AllFlags);
-                if (platHpBf != null)
+                EnsureFastReflectionHandles();
+                if (_platEnemyHpBf != null)
                 {
-                    platHpBf.SetValue(plat, hp);
+                    _platEnemyHpBf.SetValue(plat, hp);
                     return true;
+                }
+                return false;
+            }
+
+            RobotLevelRobotBodyPart robotPart = comp as RobotLevelRobotBodyPart;
+            if (robotPart != null)
+            {
+                EnsureFastReflectionHandles();
+                if (_robotPartHealthArrField != null && _robotPartCurrentField != null)
+                {
+                    try
+                    {
+                        float[] arr = _robotPartHealthArrField.GetValue(robotPart) as float[];
+                        int idx = Convert.ToInt32(_robotPartCurrentField.GetValue(robotPart));
+                        if (arr != null && idx >= 0 && idx < arr.Length)
+                        {
+                            arr[idx] = hp;
+                            return true;
+                        }
+                    }
+                    catch { }
                 }
                 return false;
             }
@@ -5246,7 +5671,13 @@ namespace CupheadCoop
         private static void NeutralizeSuperDamageDealer(object superComponent)
         {
             if (superComponent == null) return;
-            FieldInfo sddField = GetFieldInHierarchy(superComponent.GetType(), "damageDealer");
+            Type st = superComponent.GetType();
+            FieldInfo sddField;
+            if (!_superDealerFieldCache.TryGetValue(st, out sddField))
+            {
+                sddField = GetFieldInHierarchy(st, "damageDealer");
+                _superDealerFieldCache[st] = sddField;
+            }
             DamageDealer sdd = sddField != null ? sddField.GetValue(superComponent) as DamageDealer : null;
             if (sdd != null)
             {
@@ -5255,9 +5686,23 @@ namespace CupheadCoop
             }
         }
 
+        private void RecordKnownLocalProjectile(int goId)
+        {
+            if (_knownLocalProjectiles.Count > 512)
+                _knownLocalProjectiles.Clear();
+            _knownLocalProjectiles.Add(goId);
+        }
+
+        private void RecordNeutralizedRemoteProjectile(int goId)
+        {
+            if (_neutralizedRemoteProjectiles.Count > 1024)
+                _neutralizedRemoteProjectiles.Clear();
+            _neutralizedRemoteProjectiles.Add(goId);
+        }
+
         /// <summary>
-        /// Ensures projectiles and supers spawned by the remote puppet on our local screen remain 100% visual
-        /// (keeping hit sparks and animations) without dealing duplicate or off-position local damage.
+        /// Ensures projectiles, Effect-derived explosions, and supers spawned by the remote puppet on our local screen
+        /// remain 100% visual (keeping hit sparks and animations) without dealing duplicate or off-position local damage.
         /// Each player deals 100% real authoritative damage with their own shots on their own screen via EntityDamageSync.
         /// </summary>
         public int NeutralizeRemotePuppetProjectiles(bool forceScan = false)
@@ -5268,6 +5713,7 @@ namespace CupheadCoop
             int neutralizedNow = 0;
             try
             {
+                EnsureFastReflectionHandles();
                 PlayerId remoteId = GetRemotePlayerId();
                 AbstractPlayerController remoteCtrl = PlayerManager.GetPlayer(remoteId);
                 LevelPlayerController remoteLvl = remoteCtrl as LevelPlayerController;
@@ -5291,7 +5737,7 @@ namespace CupheadCoop
                     if (_projDealerField == null)
                         _projDealerField = typeof(AbstractProjectile).GetField("damageDealer", AllFlags);
 
-                    // Use Unity's O(k) native tag bucket instead of scanning 5,000+ objects via FindObjectsOfType!
+                    // Use Unity's O(k) native tag bucket and cache local bullet IDs so GetComponent runs at most ONCE per bullet!
                     GameObject[] projObjs = GameObject.FindGameObjectsWithTag("PlayerProjectile");
                     if (projObjs != null)
                     {
@@ -5300,23 +5746,160 @@ namespace CupheadCoop
                             GameObject go = projObjs[i];
                             if (go == null) continue;
                             int goId = go.GetInstanceID();
-                            if (_neutralizedRemoteProjectiles.Contains(goId))
+                            if (_neutralizedRemoteProjectiles.Contains(goId) || _knownLocalProjectiles.Contains(goId))
                                 continue;
 
                             AbstractProjectile p = go.GetComponent<AbstractProjectile>();
-                            if (p == null || p.PlayerId != remoteId)
-                                continue;
-
-                            if (_projDamageField != null)
-                                _projDamageField.SetValue(p, 0f);
-
-                            DamageDealer dd = _projDealerField != null ? _projDealerField.GetValue(p) as DamageDealer : null;
-                            if (dd != null)
+                            if (p != null)
                             {
-                                dd.SetDamage(0f);
-                                dd.SetDamageFlags(false, false, false);
-                                _neutralizedRemoteProjectiles.Add(goId);
-                                neutralizedNow++;
+                                if (p.PlayerId != remoteId)
+                                {
+                                    RecordKnownLocalProjectile(goId);
+                                    continue;
+                                }
+
+                                if (_projDamageField != null)
+                                    _projDamageField.SetValue(p, BoxedZeroFloat);
+
+                                DamageDealer dd = _projDealerField != null ? _projDealerField.GetValue(p) as DamageDealer : null;
+                                if (dd != null)
+                                {
+                                    dd.SetDamage(0f);
+                                    dd.SetDamageFlags(false, false, false);
+                                    RecordNeutralizedRemoteProjectile(goId);
+                                    neutralizedNow++;
+                                }
+                                continue;
+                            }
+
+                            // Also neutralize Effect-derived explosions if tagged PlayerProjectile
+                            WeaponArcProjectileExplosion arcExp = go.GetComponent<WeaponArcProjectileExplosion>();
+                            if (arcExp != null && _arcExplosionDealerField != null)
+                            {
+                                DamageDealer dd = _arcExplosionDealerField.GetValue(arcExp) as DamageDealer;
+                                if (dd != null)
+                                {
+                                    if (dd.PlayerId == remoteId)
+                                    {
+                                        dd.SetDamage(0f);
+                                        dd.SetDamageFlags(false, false, false);
+                                        RecordNeutralizedRemoteProjectile(goId);
+                                        neutralizedNow++;
+                                    }
+                                    else
+                                    {
+                                        RecordKnownLocalProjectile(goId);
+                                    }
+                                }
+                                continue;
+                            }
+
+                            RecordKnownLocalProjectile(goId);
+                        }
+                    }
+
+                    // Neutralize untagged Effect-derived explosions ONLY when the remote player has the matching weapon active
+                    if (remoteLvl != null && remoteLvl.weaponManager != null && _lvlWepCurrentField != null)
+                    {
+                        Weapon remoteWep = (Weapon)_lvlWepCurrentField.GetValue(remoteLvl.weaponManager);
+                        if (remoteWep == Weapon.level_weapon_arc || forceScan)
+                        {
+                            WeaponArcProjectileExplosion[] arcExps = UnityEngine.Object.FindObjectsOfType<WeaponArcProjectileExplosion>();
+                            if (arcExps != null && _arcExplosionDealerField != null)
+                            {
+                                for (int i = 0; i < arcExps.Length; i++)
+                                {
+                                    WeaponArcProjectileExplosion exp = arcExps[i];
+                                    if (exp == null) continue;
+                                    int eid = exp.gameObject.GetInstanceID();
+                                    if (_neutralizedRemoteProjectiles.Contains(eid) || _knownLocalProjectiles.Contains(eid))
+                                        continue;
+                                    DamageDealer dd = _arcExplosionDealerField.GetValue(exp) as DamageDealer;
+                                    if (dd != null && dd.PlayerId == remoteId)
+                                    {
+                                        dd.SetDamage(0f);
+                                        dd.SetDamageFlags(false, false, false);
+                                        RecordNeutralizedRemoteProjectile(eid);
+                                        neutralizedNow++;
+                                    }
+                                    else
+                                    {
+                                        RecordKnownLocalProjectile(eid);
+                                    }
+                                }
+                            }
+                        }
+
+                        if (remoteWep == Weapon.level_weapon_exploder || remoteWep == Weapon.level_weapon_bouncer || forceScan)
+                        {
+                            WeaponExploderProjectileExplosion[] exploderExps = UnityEngine.Object.FindObjectsOfType<WeaponExploderProjectileExplosion>();
+                            if (exploderExps != null && _exploderExplosionDealerField != null && _exploderExplosionWeaponField != null && _abstractLvlWepPlayerField != null)
+                            {
+                                for (int i = 0; i < exploderExps.Length; i++)
+                                {
+                                    WeaponExploderProjectileExplosion exp = exploderExps[i];
+                                    if (exp == null) continue;
+                                    int eid = exp.gameObject.GetInstanceID();
+                                    if (_neutralizedRemoteProjectiles.Contains(eid) || _knownLocalProjectiles.Contains(eid))
+                                        continue;
+                                    object wepObj = _exploderExplosionWeaponField.GetValue(exp);
+                                    LevelPlayerController ownerPlayer = wepObj != null ? _abstractLvlWepPlayerField.GetValue(wepObj) as LevelPlayerController : null;
+                                    if (ownerPlayer != null && ownerPlayer.id == remoteId)
+                                    {
+                                        DamageDealer dd = _exploderExplosionDealerField.GetValue(exp) as DamageDealer;
+                                        if (dd != null)
+                                        {
+                                            dd.SetDamage(0f);
+                                            dd.SetDamageFlags(false, false, false);
+                                        }
+                                        RecordNeutralizedRemoteProjectile(eid);
+                                        neutralizedNow++;
+                                    }
+                                    else
+                                    {
+                                        RecordKnownLocalProjectile(eid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (remotePlane != null && remotePlane.weaponManager != null && _planeWepCurrentField != null)
+                    {
+                        Weapon remotePlaneWep = (Weapon)_planeWepCurrentField.GetValue(remotePlane.weaponManager);
+                        bool remoteUsingBomb = (remotePlaneWep == Weapon.plane_weapon_bomb || remotePlaneWep == Weapon.plane_chalice_weapon_bomb);
+                        if (remoteUsingBomb)
+                        {
+                            PlanePlayerController localPlane = PlayerManager.GetPlayer(GetLocalPlayerId()) as PlanePlayerController;
+                            bool localUsingBomb = false;
+                            if (localPlane != null && localPlane.weaponManager != null)
+                            {
+                                Weapon localPlaneWep = (Weapon)_planeWepCurrentField.GetValue(localPlane.weaponManager);
+                                localUsingBomb = (localPlaneWep == Weapon.plane_weapon_bomb || localPlaneWep == Weapon.plane_chalice_weapon_bomb);
+                            }
+
+                            if (!localUsingBomb && _planeBombExplosionDealerField != null)
+                            {
+                                PlaneWeaponBombExplosion[] bombExps = UnityEngine.Object.FindObjectsOfType<PlaneWeaponBombExplosion>();
+                                if (bombExps != null)
+                                {
+                                    for (int i = 0; i < bombExps.Length; i++)
+                                    {
+                                        PlaneWeaponBombExplosion exp = bombExps[i];
+                                        if (exp == null) continue;
+                                        int eid = exp.gameObject.GetInstanceID();
+                                        if (_neutralizedRemoteProjectiles.Contains(eid))
+                                            continue;
+                                        DamageDealer dd = _planeBombExplosionDealerField.GetValue(exp) as DamageDealer;
+                                        if (dd != null)
+                                        {
+                                            dd.SetDamage(0f);
+                                            dd.SetDamageFlags(false, false, false);
+                                        }
+                                        RecordNeutralizedRemoteProjectile(eid);
+                                        neutralizedNow++;
+                                    }
+                                }
                             }
                         }
                     }
@@ -5329,13 +5912,11 @@ namespace CupheadCoop
 
                 if (remotePlane != null && remotePlane.weaponManager != null)
                 {
-                    FieldInfo psField = typeof(PlanePlayerWeaponManager).GetField("super", AllFlags);
-                    if (psField != null)
-                        NeutralizeSuperDamageDealer(psField.GetValue(remotePlane.weaponManager));
+                    if (_planeWepSuperField != null)
+                        NeutralizeSuperDamageDealer(_planeWepSuperField.GetValue(remotePlane.weaponManager));
 
-                    FieldInfo csField = typeof(PlanePlayerWeaponManager).GetField("chaliceSuper", AllFlags);
-                    if (csField != null)
-                        NeutralizeSuperDamageDealer(csField.GetValue(remotePlane.weaponManager));
+                    if (_planeWepChaliceSuperField != null)
+                        NeutralizeSuperDamageDealer(_planeWepChaliceSuperField.GetValue(remotePlane.weaponManager));
                 }
             }
             catch { }
@@ -5373,25 +5954,89 @@ namespace CupheadCoop
             return r;
         }
 
-        private byte ComputeReceiverInstanceOrder(DamageReceiver target, int ownerTypeHash)
+        private void PreGateClientEnemyDamage(DamageReceiver r, DamageDealer.DamageInfo info)
         {
-            if (target == null || _cachedEnemyReceivers.Count <= 1) return 0;
+            if (_transport.Role != CoopRole.Client || Level.Current == null || _hostConfirmedLevelWin || Level.Current.Ending || Level.Won)
+                return;
+            if (r == null || info == null || info.damage <= 0.001f)
+                return;
 
-            int order = 0;
-            int targetId = target.GetInstanceID();
-            for (int i = 0; i < _cachedEnemyReceivers.Count; i++)
+            try
             {
-                DamageReceiver r = _cachedEnemyReceivers[i];
-                if (r == null || r.type != DamageReceiver.Type.Enemy || r == target)
-                    continue;
-                Component owner = ResolveDamageReceiverOwner(r);
-                if (owner != null && GetTypeStableHash(owner.GetType()) == ownerTypeHash)
+                float incomingDmg = info.damage;
+
+                // 1. Pre-gate AbstractLevelProperties so high-damage hits (e.g. Charge 46 dmg, Supers)
+                // cannot pierce phase triggers or drop HP <= 0 -> WinInstantly() inside TakeDamage()!
+                if (!_preGateBossHpActive && EnsureBossProperties() && _bossCurrentHealthBackingField != null)
                 {
-                    if (r.GetInstanceID() < targetId)
-                        order++;
+                    float localHp = GetBossPropertiesHealth();
+                    float minAllowedHp = ComputeClientMinAllowedBossHealth();
+                    if (localHp >= 0f && (localHp - incomingDmg) < minAllowedHp)
+                    {
+                        _preGateBossHpActive = true;
+                        _preGateSavedBossHp = localHp;
+                        _preGateMinAllowedBossHp = minAllowedHp;
+                        _preGateLiftedBossHp = minAllowedHp + incomingDmg;
+                        _bossCurrentHealthBackingField.SetValue(_cachedBossProps, _preGateLiftedBossHp);
+                    }
+                }
+
+                // 2. Pre-gate final sub-HP boss entities (VeggiesLevelCarrot, TrainLevelEngineBoss, Easy TrainLevelLollipopGhoul)
+                if (_preGateSubHpOwner == null)
+                {
+                    CachedEnemyReceiverEntry cached;
+                    Component owner = _cachedEnemyReceiverById.TryGetValue(r.GetInstanceID(), out cached)
+                        ? cached.Owner
+                        : ResolveDamageReceiverOwner(r);
+                    if (owner != null && IsFinalSubHpBossEntity(owner))
+                    {
+                        float subHp;
+                        if (TryReadEntitySubHp(owner, out subHp) && subHp > 0f && (subHp - incomingDmg) < 1f)
+                        {
+                            _preGateSubHpOwner = owner;
+                            _preGateSavedSubHp = subHp;
+                            _preGateLiftedSubHp = 1f + incomingDmg;
+                            TryWriteEntitySubHp(owner, _preGateLiftedSubHp);
+                        }
+                    }
                 }
             }
-            return (byte)Mathf.Clamp(order, 0, 255);
+            catch { }
+        }
+
+        private void PostRestoreClientEnemyDamage()
+        {
+            try
+            {
+                if (_preGateBossHpActive)
+                {
+                    _preGateBossHpActive = false;
+                    if (EnsureBossProperties() && _bossCurrentHealthBackingField != null)
+                    {
+                        float afterHp = GetBossPropertiesHealth();
+                        if (afterHp > _preGateSavedBossHp)
+                        {
+                            // Receiver was a minion or partial-damage target that did not subtract full incomingDmg from properties
+                            float dealtToProps = Mathf.Max(0f, _preGateLiftedBossHp - afterHp);
+                            float restoredHp = Mathf.Max(_preGateMinAllowedBossHp, _preGateSavedBossHp - dealtToProps);
+                            _bossCurrentHealthBackingField.SetValue(_cachedBossProps, restoredHp);
+                        }
+                    }
+                }
+
+                if (_preGateSubHpOwner != null)
+                {
+                    Component owner = _preGateSubHpOwner;
+                    _preGateSubHpOwner = null;
+                    float afterSubHp;
+                    if (TryReadEntitySubHp(owner, out afterSubHp) && afterSubHp > _preGateSavedSubHp)
+                    {
+                        float dealt = Mathf.Max(0f, _preGateLiftedSubHp - afterSubHp);
+                        TryWriteEntitySubHp(owner, Mathf.Max(1f, _preGateSavedSubHp - dealt));
+                    }
+                }
+            }
+            catch { }
         }
 
         public int HookEnemyDamageReceivers()
@@ -5402,8 +6047,10 @@ namespace CupheadCoop
             int newlyHooked = 0;
             try
             {
+                EnsureFastReflectionHandles();
                 DamageReceiver[] receivers = UnityEngine.Object.FindObjectsOfType<DamageReceiver>();
                 _cachedEnemyReceivers.Clear();
+                _cachedEnemyReceiverById.Clear();
                 if (receivers == null) return 0;
 
                 for (int i = 0; i < receivers.Length; i++)
@@ -5412,18 +6059,65 @@ namespace CupheadCoop
                     if (r == null || r.type != DamageReceiver.Type.Enemy)
                         continue;
 
-                    _cachedEnemyReceivers.Add(r);
                     int id = r.GetInstanceID();
+                    Component owner = ResolveDamageReceiverOwner(r);
+                    int typeHash = GetTypeStableHash(owner != null ? owner.GetType() : r.GetType());
+
+                    _cachedEnemyReceivers.Add(new CachedEnemyReceiverEntry
+                    {
+                        Receiver = r,
+                        Owner = owner,
+                        InstanceId = id,
+                        OwnerTypeHash = typeHash,
+                        InstanceOrder = 0
+                    });
+
                     if (_hookedDamageReceivers.ContainsKey(id))
                         continue;
 
                     _hookedDamageReceivers[id] = r;
                     DamageReceiver captured = r;
-                    r.OnDamageTaken += delegate(DamageDealer.DamageInfo info)
+                    DamageReceiver.OnDamageTakenHandler preGate = delegate(DamageDealer.DamageInfo info)
                     {
+                        PreGateClientEnemyDamage(captured, info);
+                    };
+                    DamageReceiver.OnDamageTakenHandler postHandler = delegate(DamageDealer.DamageInfo info)
+                    {
+                        PostRestoreClientEnemyDamage();
                         OnLocalEnemyDamageTaken(captured, info);
                     };
+
+                    if (_damageReceiverOnDamageTakenField != null)
+                    {
+                        DamageReceiver.OnDamageTakenHandler existing =
+                            _damageReceiverOnDamageTakenField.GetValue(r) as DamageReceiver.OnDamageTakenHandler;
+                        Delegate combined = Delegate.Combine(preGate, existing);
+                        combined = Delegate.Combine(combined, postHandler);
+                        _damageReceiverOnDamageTakenField.SetValue(r, (DamageReceiver.OnDamageTakenHandler)combined);
+                    }
+                    else
+                    {
+                        r.OnDamageTaken += postHandler;
+                    }
                     newlyHooked++;
+                }
+
+                // Pre-compute InstanceOrder once per refresh using pure integer comparisons (eliminates O(M^2) GetComponent per hit!)
+                int count = _cachedEnemyReceivers.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    CachedEnemyReceiverEntry entry = _cachedEnemyReceivers[i];
+                    int order = 0;
+                    for (int j = 0; j < count; j++)
+                    {
+                        if (i == j) continue;
+                        CachedEnemyReceiverEntry other = _cachedEnemyReceivers[j];
+                        if (other.OwnerTypeHash == entry.OwnerTypeHash && other.InstanceId < entry.InstanceId)
+                            order++;
+                    }
+                    entry.InstanceOrder = (byte)Mathf.Clamp(order, 0, 255);
+                    _cachedEnemyReceivers[i] = entry;
+                    _cachedEnemyReceiverById[entry.InstanceId] = entry;
                 }
             }
             catch { }
@@ -5439,9 +6133,20 @@ namespace CupheadCoop
 
             try
             {
-                Component owner = ResolveDamageReceiverOwner(r);
-                int typeHash = GetTypeStableHash(owner != null ? owner.GetType() : r.GetType());
                 int id = r.GetInstanceID();
+                int typeHash;
+                byte instOrder = 0;
+                CachedEnemyReceiverEntry cached;
+                if (_cachedEnemyReceiverById.TryGetValue(id, out cached))
+                {
+                    typeHash = cached.OwnerTypeHash;
+                    instOrder = cached.InstanceOrder;
+                }
+                else
+                {
+                    Component owner = ResolveDamageReceiverOwner(r);
+                    typeHash = GetTypeStableHash(owner != null ? owner.GetType() : r.GetType());
+                }
 
                 EntityDamageEntry existing;
                 if (_pendingOutboundEntityDamage.TryGetValue(id, out existing))
@@ -5456,7 +6161,7 @@ namespace CupheadCoop
                     _pendingOutboundEntityDamage[id] = new EntityDamageEntry
                     {
                         TypeHash = typeHash,
-                        InstanceOrder = ComputeReceiverInstanceOrder(r, typeHash),
+                        InstanceOrder = instOrder,
                         DamageSourceByte = (byte)info.damageSource,
                         Damage = info.damage,
                         PosX = r.transform.position.x,
@@ -5488,7 +6193,7 @@ namespace CupheadCoop
             _pendingOutboundEntityDamage.Clear();
 
             byte[] pkt = CoopProtocol.BuildEntityDamageSync((byte)GetLocalPlayerId(), arr, idx);
-            _transport.Send(pkt, true);
+            _transport.SendBufferedDamage(pkt);
             return idx;
         }
 
@@ -5516,19 +6221,19 @@ namespace CupheadCoop
 
             for (int j = 0; j < _cachedEnemyReceivers.Count; j++)
             {
-                DamageReceiver r = _cachedEnemyReceivers[j];
+                CachedEnemyReceiverEntry cached = _cachedEnemyReceivers[j];
+                DamageReceiver r = cached.Receiver;
                 if (r == null || !r.enabled || r.type != DamageReceiver.Type.Enemy || !r.gameObject.activeInHierarchy)
                     continue;
 
-                Component owner = ResolveDamageReceiverOwner(r);
-                if (GetTypeStableHash(owner != null ? owner.GetType() : r.GetType()) != e.TypeHash)
+                if (cached.OwnerTypeHash != e.TypeHash)
                     continue;
 
-                float dist = Vector2.Distance(
-                    new Vector2(r.transform.position.x, r.transform.position.y),
-                    new Vector2(e.PosX, e.PosY));
-                byte localOrder = ComputeReceiverInstanceOrder(r, e.TypeHash);
-                float score = dist + (localOrder == e.InstanceOrder ? 0f : 75f);
+                Vector3 pos = r.transform.position;
+                float dx = pos.x - e.PosX;
+                float dy = pos.y - e.PosY;
+                float dist = Mathf.Sqrt(dx * dx + dy * dy);
+                float score = dist + (cached.InstanceOrder == e.InstanceOrder ? 0f : 75f);
 
                 if (score < bestScore)
                 {
@@ -5551,8 +6256,9 @@ namespace CupheadCoop
             _applyingRemoteEntityDamage = true;
             try
             {
-                if (_cachedEnemyReceivers.Count == 0)
+                if (_cachedEnemyReceivers.Count == 0 && Time.unscaledTime >= _nextDamageMissRefreshTime)
                 {
+                    _nextDamageMissRefreshTime = Time.unscaledTime + 0.5f;
                     HookEnemyDamageReceivers();
                 }
 
@@ -5564,9 +6270,10 @@ namespace CupheadCoop
                         continue;
 
                     DamageReceiver best = FindBestMatchingEnemyReceiver(e);
-                    if (best == null && !refreshedOnMiss)
+                    if (best == null && !refreshedOnMiss && Time.unscaledTime >= _nextDamageMissRefreshTime)
                     {
                         refreshedOnMiss = true;
+                        _nextDamageMissRefreshTime = Time.unscaledTime + 0.5f;
                         HookEnemyDamageReceivers();
                         best = FindBestMatchingEnemyReceiver(e);
                     }
@@ -5582,12 +6289,6 @@ namespace CupheadCoop
                         applied++;
                         _entityDamagePacketsAppliedCount++;
                     }
-                }
-
-                // Re-apply Client 1 HP Knockout Gate immediately if needed so final KNOCKOUT! stays Host-authoritative
-                if (_transport.Role == CoopRole.Client && Level.Current != null && !_hostConfirmedLevelWin)
-                {
-                    MonitorBossHealthAndKnockoutGate();
                 }
             }
             catch (Exception ex)
@@ -5642,10 +6343,15 @@ namespace CupheadCoop
                         }
                     }
 
-                    // 2. The Root Pack (VeggiesLevelOnion) Crying vs Secret HappyLeave branch sync
-                    if (Level.Current is VeggiesLevel)
+                    // 2. The Root Pack (VeggiesLevelOnion) Crying vs Secret HappyLeave branch sync (cached lookup)
+                    if (Level.Current is VeggiesLevel && _lastSyncedVeggiesOnionState < 2)
                     {
-                        VeggiesLevelOnion onion = UnityEngine.Object.FindObjectOfType<VeggiesLevelOnion>();
+                        if (_cachedVeggiesOnion == null && Time.unscaledTime >= _nextVeggiesOnionRefreshTime)
+                        {
+                            _cachedVeggiesOnion = UnityEngine.Object.FindObjectOfType<VeggiesLevelOnion>();
+                            _nextVeggiesOnionRefreshTime = Time.unscaledTime + 0.5f;
+                        }
+                        VeggiesLevelOnion onion = _cachedVeggiesOnion;
                         if (onion != null)
                         {
                             if (onion.HappyLeave && _lastSyncedVeggiesOnionState != 2)
@@ -5698,12 +6404,56 @@ namespace CupheadCoop
                     pickedProp.SetValue(null, syncedList, null);
                 }
 
+                // v1.3.5: Rebuild Baroness timeline directly WITHOUT invoking BaronessLevel.SetUpTimeline(),
+                // which would re-call castle.StartIntro() and spawn a duplicate update_current_boss_cr() coroutine!
                 BaronessLevel baroness = Level.Current as BaronessLevel;
                 if (baroness != null)
                 {
-                    MethodInfo setupTl = typeof(BaronessLevel).GetMethod("SetUpTimeline", AllFlags);
-                    if (setupTl != null)
-                        setupTl.Invoke(baroness, null);
+                    EnsureFastReflectionHandles();
+                    LevelProperties.Baroness props = (_baronessPropsField != null)
+                        ? (_baronessPropsField.GetValue(baroness) as LevelProperties.Baroness)
+                        : null;
+                    if (props != null && props.CurrentState != null)
+                    {
+                        float prevDamage = (baroness.timeline != null) ? baroness.timeline.damage : 0f;
+                        if (baroness.timeline != null)
+                        {
+                            props.OnBossDamaged -= baroness.timeline.DealDamage;
+                        }
+
+                        Level.Timeline newTimeline = new Level.Timeline();
+                        newTimeline.health = 0f;
+                        List<int> miniBossHps = new List<int>(syncedList.Count);
+                        for (int i = 0; i < syncedList.Count; i++)
+                        {
+                            int bossHp = 0;
+                            switch (syncedList[i])
+                            {
+                                case "1": bossHp = props.CurrentState.gumball.HP; break;
+                                case "2": bossHp = props.CurrentState.waffle.HP; break;
+                                case "3": bossHp = props.CurrentState.candyCorn.HP; break;
+                                case "4": bossHp = props.CurrentState.cupcake.HP; break;
+                                case "5": bossHp = props.CurrentState.jawbreaker.jawbreakerHomingHP; break;
+                            }
+                            newTimeline.health += bossHp;
+                            miniBossHps.Add(bossHp);
+                        }
+                        newTimeline.health += props.CurrentHealth;
+                        for (int i = 0; i < syncedList.Count && i < miniBossHps.Count; i++)
+                        {
+                            newTimeline.AddEventAtHealth(syncedList[i], newTimeline.GetHealthOfLastEvent() + miniBossHps[i]);
+                        }
+                        if (prevDamage > 0f && newTimeline.health > 1f)
+                        {
+                            newTimeline.DealDamage(Mathf.Min(prevDamage, newTimeline.health - 1f));
+                        }
+
+                        if (_levelTimelineBf != null)
+                        {
+                            _levelTimelineBf.SetValue(baroness, newTimeline);
+                        }
+                        props.OnBossDamaged += newTimeline.DealDamage;
+                    }
                 }
                 CupheadCoopBootstrapper.Log("[CoopDiag] Client applied BaronessMiniBossSync: " + string.Join(",", syncedList.ToArray()));
             }
@@ -5768,6 +6518,10 @@ namespace CupheadCoop
 
         private AbstractPlatformingLevelEnemy[] GetCachedPlatformingEnemies(bool forceRefresh = false)
         {
+            // v1.3.5: Strictly restricted to PlatformingLevel (0 FindObjectsOfType calls in Boss Fights!)
+            if (!(Level.Current is PlatformingLevel))
+                return null;
+
             if (forceRefresh || _cachedPlatformingEnemies == null || Time.unscaledTime >= _nextPlatEnemiesRefreshTime)
             {
                 _cachedPlatformingEnemies = UnityEngine.Object.FindObjectsOfType<AbstractPlatformingLevelEnemy>();
@@ -5776,13 +6530,40 @@ namespace CupheadCoop
             return _cachedPlatformingEnemies;
         }
 
+        private VeggiesLevelCarrotHomingProjectile[] GetCachedCarrotProjectiles(bool forceRefresh = false)
+        {
+            if (!(Level.Current is VeggiesLevel))
+                return null;
+
+            if (forceRefresh || _cachedCarrotProjectiles == null || Time.unscaledTime >= _nextCarrotProjectilesRefreshTime)
+            {
+                _cachedCarrotProjectiles = UnityEngine.Object.FindObjectsOfType<VeggiesLevelCarrotHomingProjectile>();
+                _nextCarrotProjectilesRefreshTime = Time.unscaledTime + 0.25f;
+            }
+            return _cachedCarrotProjectiles;
+        }
+
+        private void AddActiveBossEntitiesOfType<T>() where T : MonoBehaviour
+        {
+            T[] found = UnityEngine.Object.FindObjectsOfType<T>();
+            if (found == null)
+                return;
+            for (int i = 0; i < found.Length; i++)
+            {
+                T item = found[i];
+                if (item != null && item.gameObject.activeInHierarchy)
+                    _cachedBossEntities.Add(item);
+            }
+        }
+
         private void CollectActiveBossEntities(List<MonoBehaviour> outEntities, bool forceRefresh = false)
         {
             outEntities.Clear();
             if (Level.Current is PlatformingLevel)
                 return;
 
-            if (forceRefresh || _cachedBossEntities.Count == 0 || Time.unscaledTime >= _nextBossEntitiesRefreshTime)
+            // v1.3.5: Use _bossEntitiesCachePopulated so 0-entity transition windows never bypass the 0.35s TTL!
+            if (forceRefresh || !_bossEntitiesCachePopulated || Time.unscaledTime >= _nextBossEntitiesRefreshTime)
             {
                 _cachedBossEntities.Clear();
                 AbstractLevelEntity[] levelEntities = UnityEngine.Object.FindObjectsOfType<AbstractLevelEntity>();
@@ -5799,20 +6580,32 @@ namespace CupheadCoop
                     }
                 }
 
+                // v1.3.5: Expand tracking to major non-AbstractLevelEntity boss entities (strictly gated by active Level type)
                 if (Level.Current is BaronessLevel)
                 {
-                    BaronessLevelMiniBossBase[] baronessMinis = UnityEngine.Object.FindObjectsOfType<BaronessLevelMiniBossBase>();
-                    if (baronessMinis != null)
-                    {
-                        for (int i = 0; i < baronessMinis.Length; i++)
-                        {
-                            BaronessLevelMiniBossBase bm = baronessMinis[i];
-                            if (bm != null && bm.gameObject.activeInHierarchy)
-                                _cachedBossEntities.Add(bm);
-                        }
-                    }
+                    AddActiveBossEntitiesOfType<BaronessLevelMiniBossBase>();
+                    AddActiveBossEntitiesOfType<BaronessLevelBaroness>();
+                }
+                else if (Level.Current is RobotLevel)
+                {
+                    AddActiveBossEntitiesOfType<RobotLevelHelihead>();
+                    AddActiveBossEntitiesOfType<RobotLevelRobotBodyPart>();
+                }
+                else if (Level.Current is RumRunnersLevel)
+                {
+                    AddActiveBossEntitiesOfType<RumRunnersLevelMobBoss>();
+                    AddActiveBossEntitiesOfType<RumRunnersLevelSnout>();
+                }
+                else if (Level.Current is SaltbakerLevel)
+                {
+                    AddActiveBossEntitiesOfType<SaltbakerLevelHeart>();
+                }
+                else if (Level.Current is ChessPawnLevel)
+                {
+                    AddActiveBossEntitiesOfType<ChessPawnLevelPawn>();
                 }
 
+                _bossEntitiesCachePopulated = true;
                 _nextBossEntitiesRefreshTime = Time.unscaledTime + 0.35f;
             }
 
@@ -5837,17 +6630,16 @@ namespace CupheadCoop
 
             try
             {
-                List<MonoBehaviour> bossEntities = new List<MonoBehaviour>(16);
-                CollectActiveBossEntities(bossEntities, forceImmediateReliable);
-                if (bossEntities.Count == 0 && _hostBossTypeByInstance.Count == 0)
+                CollectActiveBossEntities(_scratchBossEntities, forceImmediateReliable);
+                if (_scratchBossEntities.Count == 0 && _hostBossTypeByInstance.Count == 0)
                     return;
 
-                List<BossEntitySyncEntry> entries = new List<BossEntitySyncEntry>(16);
-                HashSet<int> aliveIds = new HashSet<int>();
+                _scratchBossSyncEntries.Clear();
+                _scratchIntSetA.Clear();
 
-                for (int i = 0; i < bossEntities.Count && entries.Count < 16; i++)
+                for (int i = 0; i < _scratchBossEntities.Count && _scratchBossSyncEntries.Count < 16; i++)
                 {
-                    MonoBehaviour ent = bossEntities[i];
+                    MonoBehaviour ent = _scratchBossEntities[i];
                     if (ent == null) continue;
 
                     int id = ent.GetInstanceID();
@@ -5875,23 +6667,9 @@ namespace CupheadCoop
                     if (onion != null && onion.HappyLeave)
                         flags |= 2;
 
-                    byte stateByte = 0;
-                    PropertyInfo stateProp = ent.GetType().GetProperty("state", AllFlags);
-                    if (stateProp != null && stateProp.PropertyType.IsEnum)
-                    {
-                        try { stateByte = (byte)Convert.ToInt32(stateProp.GetValue(ent, null)); } catch { }
-                    }
-
-                    int animHash = 0;
-                    Animator anim = ent.GetComponent<Animator>();
-                    if (anim != null && anim.isActiveAndEnabled)
-                    {
-                        try { animHash = anim.GetCurrentAnimatorStateInfo(0).shortNameHash; } catch { }
-                    }
-
                     if (!isDead)
                     {
-                        aliveIds.Add(id);
+                        _scratchIntSetA.Add(id);
                         _hostBossTypeByInstance[id] = typeHash;
                         _hostBossPosByInstance[id] = new Vector2(ent.transform.position.x, ent.transform.position.y);
                         if (hasSubHp && subHp > 0f)
@@ -5906,7 +6684,8 @@ namespace CupheadCoop
                             continue;
                     }
 
-                    entries.Add(new BossEntitySyncEntry
+                    // v1.3.5: Dropped dead 20Hz GetProperty("state") + GetComponent<Animator>() reflection (0 CPU overhead)
+                    _scratchBossSyncEntries.Add(new BossEntitySyncEntry
                     {
                         EntityKey = id,
                         TypeHash = typeHash,
@@ -5914,30 +6693,30 @@ namespace CupheadCoop
                         PosY = ent.transform.position.y,
                         ScaleX = ent.transform.localScale.x,
                         SubHp = hasSubHp ? subHp : -1f,
-                        AnimStateHash = animHash,
-                        StateByte = stateByte,
+                        AnimStateHash = 0,
+                        StateByte = 0,
                         Flags = flags
                     });
                 }
 
                 // Emit explicit death notice if a tracked sub-boss entity vanished/destroyed on Host
-                if (_hostBossTypeByInstance.Count > aliveIds.Count)
+                if (_hostBossTypeByInstance.Count > _scratchIntSetA.Count)
                 {
-                    List<int> vanished = new List<int>();
+                    _scratchIntList.Clear();
                     foreach (KeyValuePair<int, int> kvp in _hostBossTypeByInstance)
                     {
-                        if (!aliveIds.Contains(kvp.Key))
-                            vanished.Add(kvp.Key);
+                        if (!_scratchIntSetA.Contains(kvp.Key))
+                            _scratchIntList.Add(kvp.Key);
                     }
-                    for (int i = 0; i < vanished.Count; i++)
+                    for (int i = 0; i < _scratchIntList.Count; i++)
                     {
-                        int vid = vanished[i];
+                        int vid = _scratchIntList[i];
                         int tHash = _hostBossTypeByInstance[vid];
                         Vector2 lastPos = _hostBossPosByInstance.ContainsKey(vid) ? _hostBossPosByInstance[vid] : Vector2.zero;
                         bool hadSubHp = _hostBossSubHpByInstance.ContainsKey(vid);
-                        if (hadSubHp && entries.Count < 18 && _killedBossEntityInstances.Add(vid))
+                        if (hadSubHp && _scratchBossSyncEntries.Count < 18 && _killedBossEntityInstances.Add(vid))
                         {
-                            entries.Add(new BossEntitySyncEntry
+                            _scratchBossSyncEntries.Add(new BossEntitySyncEntry
                             {
                                 EntityKey = vid,
                                 TypeHash = tHash,
@@ -5956,10 +6735,10 @@ namespace CupheadCoop
                     }
                 }
 
-                if (entries.Count > 0)
+                if (_scratchBossSyncEntries.Count > 0)
                 {
                     uint snapTick = forceImmediateReliable ? uint.MaxValue : _localTick;
-                    byte[] pkt = CoopProtocol.BuildBossEntitySync(snapTick, entries.ToArray(), entries.Count);
+                    byte[] pkt = CoopProtocol.BuildBossEntitySync(snapTick, _scratchBossSyncEntries.ToArray(), _scratchBossSyncEntries.Count);
                     _transport.Send(pkt, forceImmediateReliable);
                 }
             }
@@ -5995,33 +6774,45 @@ namespace CupheadCoop
             if (Level.Current != null && (Level.Current.Ending || Level.Won))
                 return 0;
 
+            // v1.3.5: Monotonic hostTick out-of-order rejection (except forced resync uint.MaxValue)
+            bool isForcedResync = (hostTick == uint.MaxValue);
+            if (!isForcedResync && hostTick != 0 && _lastRemoteBossSyncTick != 0)
+            {
+                if ((int)(hostTick - _lastRemoteBossSyncTick) <= 0)
+                    return 0;
+            }
+            if (!isForcedResync && hostTick != 0)
+            {
+                _lastRemoteBossSyncTick = hostTick;
+            }
+
             int reconciled = 0;
             try
             {
-                bool forceRefresh = (hostTick == uint.MaxValue) || CoopOnlineInterface.TestModeNoSteamWrite;
-                List<MonoBehaviour> localEntities = new List<MonoBehaviour>(16);
-                CollectActiveBossEntities(localEntities, forceRefresh);
-                if (localEntities.Count == 0)
+                bool forceRefresh = isForcedResync || CoopOnlineInterface.TestModeNoSteamWrite;
+                CollectActiveBossEntities(_scratchBossEntities, forceRefresh);
+                if (_scratchBossEntities.Count == 0)
                     return 0;
 
-                HashSet<int> matchedIds = new HashSet<int>();
+                _scratchIntSetA.Clear();
                 for (int i = 0; i < entries.Length; i++)
                 {
                     BossEntitySyncEntry e = entries[i];
                     MonoBehaviour best = null;
                     float bestDist = float.MaxValue;
 
-                    for (int j = 0; j < localEntities.Count; j++)
+                    for (int j = 0; j < _scratchBossEntities.Count; j++)
                     {
-                        MonoBehaviour cand = localEntities[j];
-                        if (cand == null || matchedIds.Contains(cand.GetInstanceID()))
+                        MonoBehaviour cand = _scratchBossEntities[j];
+                        if (cand == null || _scratchIntSetA.Contains(cand.GetInstanceID()))
                             continue;
                         if (GetTypeStableHash(cand.GetType()) != e.TypeHash)
                             continue;
 
-                        float d = Vector2.Distance(
-                            new Vector2(cand.transform.position.x, cand.transform.position.y),
-                            new Vector2(e.PosX, e.PosY));
+                        Vector3 cPos = cand.transform.position;
+                        float dx = cPos.x - e.PosX;
+                        float dy = cPos.y - e.PosY;
+                        float d = Mathf.Sqrt(dx * dx + dy * dy);
                         if (d < bestDist)
                         {
                             bestDist = d;
@@ -6032,7 +6823,7 @@ namespace CupheadCoop
                     if (best == null)
                         continue;
 
-                    matchedIds.Add(best.GetInstanceID());
+                    _scratchIntSetA.Add(best.GetInstanceID());
                     bool hostDead = (e.Flags & 1) != 0;
                     bool hostHappyLeave = (e.Flags & 2) != 0;
                     bool hasSubHp = (e.Flags & 4) != 0;
@@ -6067,29 +6858,8 @@ namespace CupheadCoop
                         continue;
                     }
 
-                    // Smoothly reconcile transform position & facing scale for root boss entities
-                    bool hasParentBossEntity = best.transform.parent != null
-                        && best.transform.parent.GetComponentInParent<AbstractLevelEntity>() != null;
-                    if (!hasParentBossEntity)
-                    {
-                        Vector3 curPos = best.transform.position;
-                        Vector3 targetPos = new Vector3(e.PosX, e.PosY, curPos.z);
-                        if (bestDist > 240f)
-                            best.transform.position = targetPos;
-                        else if (bestDist > 1.5f)
-                            best.transform.position = Vector3.Lerp(curPos, targetPos, 0.55f);
-
-                        if (Mathf.Abs(e.ScaleX) > 0.05f)
-                        {
-                            Vector3 sc = best.transform.localScale;
-                            if ((sc.x < 0f) != (e.ScaleX < 0f) && Mathf.Abs(sc.x) > 0.05f)
-                            {
-                                sc.x = (e.ScaleX < 0f) ? -Mathf.Abs(sc.x) : Mathf.Abs(sc.x);
-                                best.transform.localScale = sc;
-                            }
-                        }
-                    }
-
+                    // v1.3.5: Do NOT overwrite transform.position or localScale.x on running boss coroutines!
+                    // Reconcile authoritative sub-HP, deaths, and special states cleanly without visual rubberbanding.
                     if (hasSubHp && e.SubHp >= 0f)
                     {
                         float targetSubHp = e.SubHp;
@@ -6099,7 +6869,7 @@ namespace CupheadCoop
                         }
 
                         float localSubHp;
-                        float subHpThreshold = (hostTick == uint.MaxValue) ? 0.5f : 25.0f;
+                        float subHpThreshold = isForcedResync ? 0.5f : 25.0f;
                         if (TryReadEntitySubHp(best, out localSubHp) && Mathf.Abs(localSubHp - targetSubHp) > subHpThreshold)
                         {
                             TryWriteEntitySubHp(best, targetSubHp);
@@ -6121,27 +6891,34 @@ namespace CupheadCoop
         private void CollectAuxiliaryDamageableEnemies(List<AbstractCollidableObject> outList)
         {
             outList.Clear();
-            if (_cachedEnemyReceivers.Count == 0)
+            if (_cachedEnemyReceivers.Count == 0 && Time.unscaledTime >= _nextDamageMissRefreshTime)
             {
+                _nextDamageMissRefreshTime = Time.unscaledTime + 0.5f;
                 HookEnemyDamageReceivers();
             }
 
-            HashSet<int> addedIds = new HashSet<int>();
+            _scratchIntSetA.Clear();
             for (int i = 0; i < _cachedEnemyReceivers.Count; i++)
             {
-                DamageReceiver r = _cachedEnemyReceivers[i];
+                CachedEnemyReceiverEntry cached = _cachedEnemyReceivers[i];
+                DamageReceiver r = cached.Receiver;
                 if (r == null || r.type != DamageReceiver.Type.Enemy || !r.gameObject.activeInHierarchy)
                     continue;
 
-                AbstractCollidableObject owner = r.GetComponent<AbstractCollidableObject>();
-                if (owner == null && r.transform.parent != null)
-                    owner = r.GetComponentInParent<AbstractCollidableObject>();
+                AbstractCollidableObject owner = cached.Owner as AbstractCollidableObject;
                 if (owner == null)
                     continue;
 
                 if (owner is AbstractPlatformingLevelEnemy
                     || owner is AbstractLevelEntity
                     || owner is BaronessLevelMiniBossBase
+                    || owner is BaronessLevelBaroness
+                    || owner is RobotLevelHelihead
+                    || owner is RobotLevelRobotBodyPart
+                    || owner is RumRunnersLevelMobBoss
+                    || owner is RumRunnersLevelSnout
+                    || owner is SaltbakerLevelHeart
+                    || owner is ChessPawnLevelPawn
                     || owner is VeggiesLevelCarrotHomingProjectile
                     || owner is MausoleumLevelGhostBase)
                     continue;
@@ -6150,7 +6927,7 @@ namespace CupheadCoop
                 if (!TryReadEntitySubHp(owner, out hp))
                     continue;
 
-                if (addedIds.Add(owner.GetInstanceID()))
+                if (_scratchIntSetA.Add(owner.GetInstanceID()))
                     outList.Add(owner);
             }
         }
@@ -6177,6 +6954,7 @@ namespace CupheadCoop
             try
             {
                 // 1. PlatformingLevelEnemySpawner trigger synchronization (static scene triggers cached once per PlatformingLevel)
+                EnsureFastReflectionHandles();
                 if (Level.Current is PlatformingLevel)
                 {
                     if (_cachedLevelSpawners == null)
@@ -6184,41 +6962,36 @@ namespace CupheadCoop
                         _cachedLevelSpawners = UnityEngine.Object.FindObjectsOfType<PlatformingLevelEnemySpawner>() ?? new PlatformingLevelEnemySpawner[0];
                     }
                     PlatformingLevelEnemySpawner[] spawners = _cachedLevelSpawners;
-                    if (spawners.Length > 0)
+                    if (spawners.Length > 0 && _spawnerStartedField != null && _spawnerEndedField != null)
                     {
-                        FieldInfo startedField = typeof(PlatformingLevelEnemySpawner).GetField("started", AllFlags);
-                        FieldInfo endedField = typeof(PlatformingLevelEnemySpawner).GetField("ended", AllFlags);
-                        if (startedField != null && endedField != null)
+                        for (int i = 0; i < spawners.Length; i++)
                         {
-                            for (int i = 0; i < spawners.Length; i++)
+                            PlatformingLevelEnemySpawner sp = spawners[i];
+                            if (sp == null) continue;
+                            int spHash = GetSpawnerStableHash(sp);
+
+                            bool isStarted = (bool)_spawnerStartedField.GetValue(sp);
+                            bool isEnded = (bool)_spawnerEndedField.GetValue(sp);
+
+                            if (isStarted && (_startedSpawnerHashes.Add(spHash) || forceImmediateReliable))
                             {
-                                PlatformingLevelEnemySpawner sp = spawners[i];
-                                if (sp == null) continue;
-                                int spHash = GetSpawnerStableHash(sp);
-
-                                bool isStarted = (bool)startedField.GetValue(sp);
-                                bool isEnded = (bool)endedField.GetValue(sp);
-
-                                if (isStarted && (_startedSpawnerHashes.Add(spHash) || forceImmediateReliable))
-                                {
-                                    byte[] pkt = CoopProtocol.BuildLevelEvent(
-                                        LevelEventType.SpawnerTriggerSync,
-                                        (byte)PlayerId.PlayerOne,
-                                        1f,
-                                        0f,
-                                        spHash);
-                                    _transport.Send(pkt, true);
-                                }
-                                if (isEnded && (_endedSpawnerHashes.Add(spHash) || forceImmediateReliable))
-                                {
-                                    byte[] pkt = CoopProtocol.BuildLevelEvent(
-                                        LevelEventType.SpawnerTriggerSync,
-                                        (byte)PlayerId.PlayerOne,
-                                        2f,
-                                        0f,
-                                        spHash);
-                                    _transport.Send(pkt, true);
-                                }
+                                byte[] pkt = CoopProtocol.BuildLevelEvent(
+                                    LevelEventType.SpawnerTriggerSync,
+                                    (byte)PlayerId.PlayerOne,
+                                    1f,
+                                    0f,
+                                    spHash);
+                                _transport.Send(pkt, true);
+                            }
+                            if (isEnded && (_endedSpawnerHashes.Add(spHash) || forceImmediateReliable))
+                            {
+                                byte[] pkt = CoopProtocol.BuildLevelEvent(
+                                    LevelEventType.SpawnerTriggerSync,
+                                    (byte)PlayerId.PlayerOne,
+                                    2f,
+                                    0f,
+                                    spHash);
+                                _transport.Send(pkt, true);
                             }
                         }
                     }
@@ -6226,25 +6999,25 @@ namespace CupheadCoop
 
                 // 2. Active enemies & boss summons (Platforming + Homing Carrots + Airplane/Summon Damageable Enemies)
                 AbstractPlatformingLevelEnemy[] platEnemies = GetCachedPlatformingEnemies(forceImmediateReliable);
-                VeggiesLevelCarrotHomingProjectile[] carrotProjectiles = (Level.Current is VeggiesLevel)
-                    ? UnityEngine.Object.FindObjectsOfType<VeggiesLevelCarrotHomingProjectile>()
-                    : null;
-                List<AbstractCollidableObject> auxEnemies = new List<AbstractCollidableObject>(12);
-                CollectAuxiliaryDamageableEnemies(auxEnemies);
+                VeggiesLevelCarrotHomingProjectile[] carrotProjectiles = GetCachedCarrotProjectiles(forceImmediateReliable);
+                CollectAuxiliaryDamageableEnemies(_scratchAuxEnemies);
 
                 int platLen = platEnemies != null ? platEnemies.Length : 0;
                 int carrotLen = carrotProjectiles != null ? carrotProjectiles.Length : 0;
-                if (platLen == 0 && carrotLen == 0 && auxEnemies.Count == 0 && _hostEnemyLastKnownHp.Count == 0)
+                if (platLen == 0 && carrotLen == 0 && _scratchAuxEnemies.Count == 0 && _hostEnemyLastKnownHp.Count == 0)
                     return;
 
-                FieldInfo carrotHpField = (carrotLen > 0) ? typeof(VeggiesLevelCarrotHomingProjectile).GetField("health", AllFlags) : null;
-                FieldInfo platStartedBf = typeof(AbstractPlatformingLevelEnemy).GetField("<_started>k__BackingField", AllFlags);
+                FieldInfo carrotHpField = _carrotHpField;
+                FieldInfo platStartedBf = _platEnemyStartedBf;
 
                 AbstractPlayerController p1Ref = PlayerManager.GetPlayer(PlayerId.PlayerOne);
                 AbstractPlayerController p2Ref = PlayerManager.GetPlayer(PlayerId.PlayerTwo);
 
-                List<EnemySyncEntry> entries = new List<EnemySyncEntry>(28);
-                HashSet<int> currentAliveIds = new HashSet<int>();
+                _scratchEnemySyncEntries.Clear();
+                List<EnemySyncEntry> entries = _scratchEnemySyncEntries;
+                List<AbstractCollidableObject> auxEnemies = _scratchAuxEnemies;
+                _scratchIntSetA.Clear();
+                HashSet<int> currentAliveIds = _scratchIntSetA;
 
                 for (int i = 0; i < platLen; i++)
                 {
@@ -6444,23 +7217,23 @@ namespace CupheadCoop
 
             try
             {
+                EnsureFastReflectionHandles();
                 AbstractPlatformingLevelEnemy[] platEnemies = GetCachedPlatformingEnemies(false);
-                VeggiesLevelCarrotHomingProjectile[] carrotProjectiles = (Level.Current is VeggiesLevel)
-                    ? UnityEngine.Object.FindObjectsOfType<VeggiesLevelCarrotHomingProjectile>()
-                    : null;
-                List<AbstractCollidableObject> auxEnemies = new List<AbstractCollidableObject>(12);
-                CollectAuxiliaryDamageableEnemies(auxEnemies);
-                FieldInfo platHpBf = typeof(AbstractPlatformingLevelEnemy).GetField("<Health>k__BackingField", AllFlags);
-                FieldInfo platStartedBf = typeof(AbstractPlatformingLevelEnemy).GetField("<_started>k__BackingField", AllFlags);
-                MethodInfo platDieMethod = typeof(AbstractPlatformingLevelEnemy).GetMethod("Die", AllFlags);
-                MethodInfo platOnStartMethod = typeof(AbstractPlatformingLevelEnemy).GetMethod("OnStart", AllFlags);
-                FieldInfo carrotHpField = (carrotProjectiles != null) ? typeof(VeggiesLevelCarrotHomingProjectile).GetField("health", AllFlags) : null;
-                MethodInfo carrotDieMethod = (carrotProjectiles != null) ? typeof(VeggiesLevelCarrotHomingProjectile).GetMethod("Die", AllFlags) : null;
+                VeggiesLevelCarrotHomingProjectile[] carrotProjectiles = GetCachedCarrotProjectiles(false);
+                CollectAuxiliaryDamageableEnemies(_scratchAuxEnemies);
+                List<AbstractCollidableObject> auxEnemies = _scratchAuxEnemies;
+                FieldInfo platHpBf = _platEnemyHpBf;
+                FieldInfo platStartedBf = _platEnemyStartedBf;
+                MethodInfo platDieMethod = _platEnemyDieMethod;
+                MethodInfo platOnStartMethod = _platEnemyOnStartMethod;
+                FieldInfo carrotHpField = _carrotHpField;
+                MethodInfo carrotDieMethod = _carrotDieMethod;
                 int carrotTypeHash = GetTypeStableHash(typeof(VeggiesLevelCarrotHomingProjectile));
 
                 if (isHostSnapshot && _transport.Role == CoopRole.Client)
                 {
-                    HashSet<int> matchedLocalIds = new HashSet<int>();
+                    _scratchIntSetA.Clear();
+                    HashSet<int> matchedLocalIds = _scratchIntSetA;
 
                     for (int i = 0; i < entries.Length; i++)
                     {
@@ -6766,10 +7539,11 @@ namespace CupheadCoop
                 PlatformingLevelEnemySpawner[] spawners = _cachedLevelSpawners;
                 if (spawners == null) return;
 
-                FieldInfo startedField = typeof(PlatformingLevelEnemySpawner).GetField("started", AllFlags);
-                FieldInfo endedField = typeof(PlatformingLevelEnemySpawner).GetField("ended", AllFlags);
-                MethodInfo startSpawningMethod = typeof(PlatformingLevelEnemySpawner).GetMethod("StartSpawning", AllFlags);
-                MethodInfo endSpawningMethod = typeof(PlatformingLevelEnemySpawner).GetMethod("EndSpawning", AllFlags);
+                EnsureFastReflectionHandles();
+                FieldInfo startedField = _spawnerStartedField;
+                FieldInfo endedField = _spawnerEndedField;
+                MethodInfo startSpawningMethod = _spawnerStartMethod;
+                MethodInfo endSpawningMethod = _spawnerEndMethod;
 
                 for (int i = 0; i < spawners.Length; i++)
                 {
@@ -6835,15 +7609,23 @@ namespace CupheadCoop
             _killedEnemyKeys.Clear();
             _clientEnemyLastReportedHp.Clear();
             _neutralizedRemoteProjectiles.Clear();
+            _knownLocalProjectiles.Clear();
             _hookedDamageReceivers.Clear();
             _cachedEnemyReceivers.Clear();
+            _cachedEnemyReceiverById.Clear();
+            _nextDamageMissRefreshTime = 0f;
             _cachedDialoguePoints = null;
             _nextDialogueCacheRefreshTime = 0f;
             _cachedLevelSpawners = null;
             _cachedPlatformingEnemies = null;
             _nextPlatEnemiesRefreshTime = 0f;
             _cachedBossEntities.Clear();
+            _bossEntitiesCachePopulated = false;
             _nextBossEntitiesRefreshTime = 0f;
+            _cachedCarrotProjectiles = null;
+            _nextCarrotProjectilesRefreshTime = 0f;
+            _cachedVeggiesOnion = null;
+            _nextVeggiesOnionRefreshTime = 0f;
             _cachedMausoleumGhosts = null;
             _nextMausoleumGhostsRefreshTime = 0f;
             _nextMapBoatmanCheckTime = 0f;
@@ -6853,6 +7635,7 @@ namespace CupheadCoop
             _clientEnemySmoothTargets.Clear();
             _hasPrevLocalLevelPos = false;
             _lastRemotePlayerTick = 0;
+            _lastRemoteBossSyncTick = 0;
             _hasRemoteLevelTarget = false;
             _hasRemoteMapTarget = false;
             _consecutiveRemoteNotShootingPackets = 0;
@@ -6867,6 +7650,8 @@ namespace CupheadCoop
             _lastSyncedVeggiesOnionState = 0;
             _hookedMausoleumInstanceId = 0;
             _sentMausoleumLose = false;
+            _preGateBossHpActive = false;
+            _preGateSubHpOwner = null;
             SetIgnoreRemoteDeathWindow(2.5f);
 
             try
@@ -6878,26 +7663,34 @@ namespace CupheadCoop
 
                 if (isSameSceneReload && !_applyingRemoteSceneLoad)
                 {
+                    ResetSceneEndTransitionDelay();
+                    _syncedRngForLevelInstanceId = 0;
+                    _rngSyncCountForCurrentLevel = 0;
+                    _levelReadySentCountForCurrentLevel = 0;
                     _remoteReadyForLevelId = -1;
-                    BeginLevelReadyGate((int)Level.Current.CurrentLevel);
+                    _remoteReadyForSeq = -1;
+                    _levelReadyGoSentForCurrentSeq = false;
 
                     if (_transport.Role == CoopRole.Host)
                     {
                         _sceneLoadSequence++;
-                        _currentRngSeed = Environment.TickCount ^ (_sceneLoadSequence * 7919);
+                        _currentRngSeed = NormalizeRngSeed(Environment.TickCount ^ (_sceneLoadSequence * 7919));
                         SynchronizeBossPropertiesRng(_currentRngSeed);
+                        int encodedModeAndSeq = ((_sceneLoadSequence & 0xFFFFF) << 4) | (((int)Level.Current.mode) & 0xF);
                         byte[] reloadPkt = CoopProtocol.BuildLevelEvent(
                             LevelEventType.LevelReload,
                             0,
                             (int)Level.Current.CurrentLevel,
-                            (int)Level.Current.mode,
+                            (float)encodedModeAndSeq,
                             _currentRngSeed);
                         _transport.Send(reloadPkt, true);
+                        BeginLevelReadyGate((int)Level.Current.CurrentLevel);
                     }
                     else if (_transport.Role == CoopRole.Client)
                     {
                         _clientInitiatedReload = true;
                         _clientInitiatedReloadTime = Time.unscaledTime;
+                        BeginLevelReadyGate((int)Level.Current.CurrentLevel);
                         byte[] reqPkt = CoopProtocol.BuildSceneRequest(
                             SceneRequestKind.ReloadLevel,
                             SceneManager.GetActiveScene().name,
@@ -6924,11 +7717,13 @@ namespace CupheadCoop
 
         private void OnLocalBossPhaseChanged()
         {
+            _bossEntitiesCachePopulated = false;
             _nextBossEntitiesRefreshTime = 0f;
             if (!_transport.IsConnected || _transport.Role != CoopRole.Host || Level.Current == null)
                 return;
 
-            int phaseSeed = _currentRngSeed ^ (((int)_localTick + 1) * 0x45D9F);
+            // v1.3.5: Use 23-bit masked seed so Host and Client apply the exact same UnityEngine.Random.InitState
+            int phaseSeed = NormalizeRngSeed(_currentRngSeed ^ (((int)_localTick + 1) * 0x45D9F));
             _currentRngSeed = phaseSeed;
             UnityEngine.Random.InitState(_currentRngSeed);
             float dmg = Level.Current.timeline != null ? Level.Current.timeline.damage : 0f;
@@ -7187,21 +7982,21 @@ namespace CupheadCoop
             _transport.Send(pkt.Serialize(), false);
         }
 
-        private void OnPacketReceived(byte[] data)
+        private void OnPacketReceived(byte[] data, int length)
         {
-            if (data == null || data.Length == 0)
+            if (data == null || length <= 0 || length > data.Length)
                 return;
 
             try
             {
                 // Zero-allocation fast path for 60Hz PlayerState packets
-                if ((PacketType)data[0] == PacketType.PlayerState && data.Length >= PlayerStatePacket.WireSize)
+                if ((PacketType)data[0] == PacketType.PlayerState && length >= PlayerStatePacket.WireSize)
                 {
                     HandlePlayerState(PlayerStatePacket.DeserializeFromBytes(data));
                     return;
                 }
 
-                using (MemoryStream ms = new MemoryStream(data))
+                using (MemoryStream ms = new MemoryStream(data, 0, length, false))
                 using (BinaryReader br = new BinaryReader(ms))
                 {
                     PacketType type = (PacketType)br.ReadByte();
@@ -7320,7 +8115,7 @@ namespace CupheadCoop
             if (_transport.Role == CoopRole.Client)
             {
                 _sessionEpoch = epoch;
-                _currentRngSeed = rngSeed;
+                _currentRngSeed = NormalizeRngSeed(rngSeed);
                 SynchronizeBossPropertiesRng(_currentRngSeed);
             }
 
@@ -7865,10 +8660,10 @@ namespace CupheadCoop
                     if (isShrunk != _wasRemotePlaneShrunk && planeRemote.animationController != null)
                     {
                         _wasRemotePlaneShrunk = isShrunk;
-                        FieldInfo shrinkStateField = typeof(PlanePlayerAnimationController).GetField("<ShrinkState>k__BackingField", AllFlags);
-                        if (shrinkStateField != null)
+                        EnsureFastReflectionHandles();
+                        if (_planeAnimShrinkStateField != null)
                         {
-                            shrinkStateField.SetValue(planeRemote.animationController, Enum.ToObject(shrinkStateField.FieldType, isShrunk ? 1 : 0));
+                            _planeAnimShrinkStateField.SetValue(planeRemote.animationController, Enum.ToObject(_planeAnimShrinkStateField.FieldType, isShrunk ? 1 : 0));
                         }
                         if (planeRemote.animator != null)
                         {
@@ -7882,20 +8677,15 @@ namespace CupheadCoop
                     {
                         EnsurePlaneWeaponsInitialized(planeRemote.weaponManager);
 
-                        if (pkt.CurrentWeaponId != 0)
+                        if (pkt.CurrentWeaponId != 0 && _planeWepCurrentField != null)
                         {
-                            FieldInfo cwField = typeof(PlanePlayerWeaponManager).GetField("currentWeapon", AllFlags);
-                            if (cwField != null)
+                            Weapon cur = (Weapon)_planeWepCurrentField.GetValue(planeRemote.weaponManager);
+                            if (cur != (Weapon)pkt.CurrentWeaponId)
                             {
-                                Weapon cur = (Weapon)cwField.GetValue(planeRemote.weaponManager);
-                                if (cur != (Weapon)pkt.CurrentWeaponId)
-                                {
-                                    MethodInfo swMethod = typeof(PlanePlayerWeaponManager).GetMethod("SwitchWeapon", AllFlags);
-                                    if (swMethod != null)
-                                        swMethod.Invoke(planeRemote.weaponManager, new object[] { (Weapon)pkt.CurrentWeaponId });
-                                    else
-                                        cwField.SetValue(planeRemote.weaponManager, (Weapon)pkt.CurrentWeaponId);
-                                }
+                                if (_planeWepSwitchMethod != null)
+                                    _planeWepSwitchMethod.Invoke(planeRemote.weaponManager, new object[] { (Weapon)pkt.CurrentWeaponId });
+                                else
+                                    _planeWepCurrentField.SetValue(planeRemote.weaponManager, (Weapon)pkt.CurrentWeaponId);
                             }
                         }
 
@@ -7904,7 +8694,7 @@ namespace CupheadCoop
                         {
                             _wasRemotePlaneShooting = isPlaneShooting;
                             planeRemote.weaponManager.IsShooting = isPlaneShooting;
-                            MethodInfo m = typeof(PlanePlayerWeaponManager).GetMethod(isPlaneShooting ? "StartBasic" : "EndBasic", AllFlags);
+                            MethodInfo m = isPlaneShooting ? _planeWepStartBasicMethod : _planeWepEndBasicMethod;
                             if (m != null) m.Invoke(planeRemote.weaponManager, null);
                         }
                     }
@@ -8055,6 +8845,7 @@ namespace CupheadCoop
             try
             {
                 _lastRemotePlayerTick = 0;
+                _lastRemoteBossSyncTick = 0;
                 _hasRemoteLevelTarget = false;
                 _hasRemoteMapTarget = false;
                 _clientEnemySmoothTargets.Clear();
@@ -8195,19 +8986,30 @@ namespace CupheadCoop
                     break;
 
                 case LevelEventType.BossPhaseChange:
+                    _bossEntitiesCachePopulated = false;
                     _nextBossEntitiesRefreshTime = 0f;
                     if (_transport.Role == CoopRole.Client)
                     {
-                        _currentRngSeed = intVal;
-                        SynchronizeBossPropertiesRng(_currentRngSeed);
+                        // v1.3.5: Do NOT call SynchronizeBossPropertiesRng() on phase change (which re-shuffles Client
+                        // patterns[] / string[]!). Apply identical masked seed to UnityEngine.Random.InitState only!
+                        _currentRngSeed = NormalizeRngSeed(intVal);
+                        UnityEngine.Random.InitState(_currentRngSeed);
+                        if (valB >= 0f)
+                        {
+                            _lastHostBossCurrentHealth = valB;
+                        }
                         SyncClientBossPhaseIndex(playerIdByte, valB);
                         if (Level.Current != null && Level.Current.timeline != null)
                         {
-                            float delta = valA - Level.Current.timeline.damage;
+                            float maxSafeDmg = _hostConfirmedLevelWin
+                                ? Level.Current.timeline.health
+                                : Mathf.Max(0f, Level.Current.timeline.health - 1f);
+                            float targetDmg = Mathf.Min(valA, maxSafeDmg);
+                            float delta = targetDmg - Level.Current.timeline.damage;
                             if (delta > 0f)
                                 Level.Current.timeline.DealDamage(delta);
                         }
-                        CupheadCoopBootstrapper.Log("[CoopDiag] BossPhase: Client synced to phase stateIndex=" + playerIdByte + " (hp=" + valB + ", seed=" + intVal + ")");
+                        CupheadCoopBootstrapper.Log("[CoopDiag] BossPhase: Client synced to phase stateIndex=" + playerIdByte + " (hp=" + valB + ", seed=" + _currentRngSeed + ")");
                     }
                     break;
 
@@ -8251,29 +9053,64 @@ namespace CupheadCoop
                     break;
 
                 case LevelEventType.LevelReady:
-                    _remoteReadyForLevelId = intVal;
-                    if (_transport.Role == CoopRole.Client && (int)valB != 0)
+                {
+                    bool isGoPacket = (playerIdByte & CoopProtocol.LevelReadyGoFlag) != 0;
+                    int recvSeq = (int)Mathf.Round(valA);
+                    int recvSeed = (int)Mathf.Round(valB);
+
+                    // Ignore stale LevelReady packets from a dying pre-retry scene!
+                    if (recvSeq > 0 && _sceneLoadSequence > 0 && recvSeq < _sceneLoadSequence)
                     {
-                        _currentRngSeed = (int)valB;
+                        break;
+                    }
+
+                    bool localSceneLoading = SceneLoader.Exists && SceneLoader.CurrentlyLoading;
+
+                    if (recvSeq > _sceneLoadSequence)
+                    {
+                        _sceneLoadSequence = recvSeq;
+                        if (_waitingAtLevelReadyGate)
+                            _levelReadyGateSeq = recvSeq;
+                    }
+
+                    _remoteReadyForLevelId = intVal;
+                    _remoteReadyForSeq = recvSeq;
+
+                    if (_transport.Role == CoopRole.Client && recvSeed != 0)
+                    {
+                        _currentRngSeed = NormalizeRngSeed(recvSeed);
+                        // Internally guarded: runs at most ONCE per Level instance and NEVER after Level.Current.Started
                         SynchronizeBossPropertiesRng(_currentRngSeed);
                     }
-                    if (_waitingAtLevelReadyGate && _levelReadyGateLevelId == intVal)
+
+                    if (_waitingAtLevelReadyGate
+                        && _levelReadyGateLevelId == intVal
+                        && (recvSeq == 0 || _levelReadyGateSeq <= 0 || recvSeq == _levelReadyGateSeq)
+                        && !localSceneLoading)
                     {
-                        CupheadCoopBootstrapper.Log("LevelReadyGate released via remote LevelReady event for level " + (Levels)intVal);
+                        if (_transport.Role == CoopRole.Host && !_levelReadyGoSentForCurrentSeq && _transport.IsConnected)
+                        {
+                            _levelReadyGoSentForCurrentSeq = true;
+                            SendLevelReadyPacket(intVal, true);
+                        }
+                        CupheadCoopBootstrapper.Log("LevelReadyGate released via remote LevelReady event for level " + (Levels)intVal + " (seq=" + recvSeq + ", go=" + isGoPacket + ")");
                         ReleaseLevelReadyGate();
                     }
-                    else if (Level.Current != null && (int)Level.Current.CurrentLevel == intVal && _transport.IsConnected)
+                    else if (_transport.Role == CoopRole.Host
+                        && !isGoPacket
+                        && !_levelReadyGoSentForCurrentSeq
+                        && !localSceneLoading
+                        && Level.Current != null
+                        && (int)Level.Current.CurrentLevel == intVal
+                        && (recvSeq == 0 || recvSeq == _sceneLoadSequence)
+                        && _transport.IsConnected)
                     {
-                        // Echo LevelReady back so the partner never gets stuck waiting if our initial packet arrived before their gate opened
-                        byte[] echoReady = CoopProtocol.BuildLevelEvent(
-                            LevelEventType.LevelReady,
-                            (byte)GetLocalPlayerId(),
-                            _sceneLoadSequence,
-                            _transport.Role == CoopRole.Host ? (float)_currentRngSeed : 0f,
-                            intVal);
-                        _transport.Send(echoReady, true);
+                        // One-shot GO reply only if Host never sent GO for this sequence; ZERO echo loop possible!
+                        _levelReadyGoSentForCurrentSeq = true;
+                        SendLevelReadyPacket(intVal, true);
                     }
                     break;
+                }
 
                 case LevelEventType.PauseSync:
                     CupheadCoopBootstrapper.Log("[CoopDiag] PauseSync: Partner toggled pause=" + (intVal != 0));
@@ -8294,16 +9131,29 @@ namespace CupheadCoop
                 case LevelEventType.LevelReload:
                     if (_transport.Role == CoopRole.Client)
                     {
-                        CupheadCoopBootstrapper.Log("[CoopDiag] LevelOutcome: Client applying LevelReload (Retry) for level=" + (Levels)(int)valA + " (seed=" + intVal + ")");
+                        int encodedModeSeq = (int)Mathf.Round(valB);
+                        int reloadMode = encodedModeSeq & 0xF;
+                        int reloadSeq = encodedModeSeq >> 4;
+                        if (reloadSeq > 0)
+                            _sceneLoadSequence = reloadSeq;
+                        else
+                            _sceneLoadSequence++;
+
+                        if (_waitingAtLevelReadyGate)
+                            _levelReadyGateSeq = _sceneLoadSequence;
+
+                        _currentRngSeed = NormalizeRngSeed(intVal);
+                        CupheadCoopBootstrapper.Log("[CoopDiag] LevelOutcome: Client applying LevelReload (Retry) for level=" + (Levels)(int)valA + " (seq=" + _sceneLoadSequence + ", seed=" + _currentRngSeed + ")");
                         _remoteReadyForLevelId = -1;
+                        _remoteReadyForSeq = -1;
+                        _levelReadyGoSentForCurrentSeq = false;
                         SetIgnoreRemoteDeathWindow(2.5f);
-                        _currentRngSeed = intVal;
-                        SynchronizeBossPropertiesRng(_currentRngSeed);
 
                         if (_clientInitiatedReload && (Time.unscaledTime - _clientInitiatedReloadTime) < 8.0f)
                         {
-                            // Client already initiated this reload locally; just adopt the Host's RNG seed!
+                            // Client already initiated this reload locally; adopt Host's seq & RNG seed once before Started!
                             _clientInitiatedReload = false;
+                            SynchronizeBossPropertiesRng(_currentRngSeed);
                             break;
                         }
 
@@ -8312,7 +9162,7 @@ namespace CupheadCoop
                         _applyingRemoteSceneLoad = true;
                         try
                         {
-                            Level.SetCurrentMode((Level.Mode)(int)valB);
+                            Level.SetCurrentMode((Level.Mode)reloadMode);
                             if (Level.IsDicePalace || Level.IsDicePalaceMain)
                             {
                                 DicePalaceMainLevelGameInfo.CleanUpRetry();
@@ -8591,8 +9441,7 @@ namespace CupheadCoop
                 return;
             }
 
-            _currentRngSeed = rngSeed;
-            SynchronizeBossPropertiesRng(_currentRngSeed);
+            _currentRngSeed = NormalizeRngSeed(rngSeed);
 
             if (_transport.Role == CoopRole.Client && !string.IsNullOrEmpty(sceneName))
             {
@@ -8605,15 +9454,23 @@ namespace CupheadCoop
                 if (isNewLoad)
                 {
                     _lastReceivedSceneLoadSeq = loadSeq;
+                    if (loadSeq > 0)
+                    {
+                        _sceneLoadSequence = loadSeq;
+                        if (_waitingAtLevelReadyGate)
+                            _levelReadyGateSeq = loadSeq;
+                    }
                     _lastSyncedScene = sceneName;
                     _remoteReadyForLevelId = -1;
+                    _remoteReadyForSeq = -1;
+                    _levelReadyGoSentForCurrentSeq = false;
 
                     // If the Client itself requested this exact scene transition recently, don't reload it a second time!
                     if (activeScene == sceneName && _lastClientRequestedScene == sceneName && (Time.unscaledTime - _lastClientRequestTime) < 12.0f)
                     {
                         _lastClientRequestedScene = string.Empty;
                         SynchronizeBossPropertiesRng(_currentRngSeed);
-                        CupheadCoopBootstrapper.Log("Client adopted Host RNG seed for Client-requested scene: " + sceneName);
+                        CupheadCoopBootstrapper.Log("Client adopted Host RNG seed for Client-requested scene: " + sceneName + " (seq=" + _sceneLoadSequence + ")");
                         return;
                     }
 

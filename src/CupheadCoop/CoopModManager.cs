@@ -31,6 +31,9 @@ namespace CupheadCoop
         private float _pingTimer;
         private TcpListener _bridgeListener;
         private int _bridgePort = 26899;
+        private string _bridgeReqPath;
+        private string _bridgeRespPath;
+        private float _nextBridgePollTime;
 
         // 0 = Auto (Follow Cuphead's Localization.language), 1 = Forced PT-BR, 2 = Forced EN
         private int _languageMode;
@@ -90,6 +93,8 @@ namespace CupheadCoop
 
             Transport = new CoopNetworkTransport();
             Sync = new CoopSyncController(Transport);
+            _bridgeReqPath = Path.GetFullPath("coop_bridge_req.txt");
+            _bridgeRespPath = Path.GetFullPath("coop_bridge_resp.json");
 
             ParseCommandLineArgs();
             StartAutomationBridge(_bridgePort);
@@ -406,10 +411,16 @@ namespace CupheadCoop
 
         private void PollAutomationBridge()
         {
+            // v1.3.5: Throttle OS File.Exists() syscall and reuse cached paths (zero per-frame string allocs)
+            float pollInterval = CoopOnlineInterface.TestModeNoSteamWrite ? 0.03f : 0.25f;
+            if (Time.unscaledTime < _nextBridgePollTime)
+                return;
+            _nextBridgePollTime = Time.unscaledTime + pollInterval;
+
             try
             {
-                string reqPath = Path.GetFullPath("coop_bridge_req.txt");
-                string respPath = Path.GetFullPath("coop_bridge_resp.json");
+                string reqPath = !string.IsNullOrEmpty(_bridgeReqPath) ? _bridgeReqPath : Path.GetFullPath("coop_bridge_req.txt");
+                string respPath = !string.IsNullOrEmpty(_bridgeRespPath) ? _bridgeRespPath : Path.GetFullPath("coop_bridge_resp.json");
                 if (File.Exists(reqPath))
                 {
                     string cmd = File.ReadAllText(reqPath, Encoding.UTF8).Trim();
@@ -618,7 +629,7 @@ namespace CupheadCoop
                     && PauseManager.state == PauseManager.State.Paused
                     && CupheadTime.GlobalSpeed == 0f
                     && Time.timeScale == 0f;
-                byte[] readyPkt = CoopProtocol.BuildLevelEvent(LevelEventType.LevelReady, (byte)PlayerId.PlayerTwo, 1f, 0f, (int)Levels.Veggies);
+                byte[] readyPkt = CoopProtocol.BuildLevelEvent(LevelEventType.LevelReady, (byte)PlayerId.PlayerTwo, (float)Sync.SceneLoadSequence, 0f, (int)Levels.Veggies);
                 Transport.InjectTestPayload(readyPkt);
                 bool gateReleased = !Sync.IsWaitingAtLevelReadyGate
                     && PauseManager.state != PauseManager.State.Paused
@@ -803,11 +814,11 @@ namespace CupheadCoop
                         && deathPkt != null && deathPkt.Length >= 15;
                 }
 
-                // Fix #4 (v1.1.1): Deterministic Boss Attack Pattern RNG Sync
+                // Fix #4 (v1.1.1): Deterministic Boss Attack Pattern RNG Sync (explicit force=true unit check)
                 bool bossPatternRngSyncVerified = false;
                 if (Level.Current != null)
                 {
-                    bool synced1 = Sync.SynchronizeBossPropertiesRng(777777);
+                    bool synced1 = Sync.SynchronizeBossPropertiesRng(777777, true);
                     var flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly;
                     System.Reflection.FieldInfo propsField = Level.Current.GetType().GetField("properties", flags);
                     if (propsField != null)
@@ -824,7 +835,7 @@ namespace CupheadCoop
                                 {
                                     int expectedIdx = (int)patIdxField.GetValue(curState);
                                     patIdxField.SetValue(curState, 9999);
-                                    bool synced2 = Sync.SynchronizeBossPropertiesRng(777777);
+                                    bool synced2 = Sync.SynchronizeBossPropertiesRng(777777, true);
                                     int restoredIdx = (int)patIdxField.GetValue(curState);
                                     bossPatternRngSyncVerified = synced1 && synced2 && restoredIdx == expectedIdx && restoredIdx != 9999;
                                 }
@@ -1071,8 +1082,9 @@ namespace CupheadCoop
                     float afterForcedResyncHp;
                     CoopSyncController.TryReadEntitySubHp(livePotato, out afterForcedResyncHp);
 
+                    // v1.3.5: BossEntitySync reconciles SubHp cleanly WITHOUT warping/fighting running boss coroutine transforms!
                     bossEntitySyncOk = (Sync.BossEntitySnapshotsAppliedCount == beforeBossSnap + 3)
-                        && Mathf.Abs(livePotato.transform.position.x - (origPotatoPos.x + 300f)) < 1f
+                        && Mathf.Abs(livePotato.transform.position.x - origPotatoPos.x) < 1f
                         && Mathf.Abs(syncedPotatoHp - 222f) < 0.5f
                         && Mathf.Abs(afterSmallDeltaHp - 222f) < 0.5f
                         && Mathf.Abs(afterForcedResyncHp - 215f) < 0.5f;
@@ -1229,8 +1241,248 @@ namespace CupheadCoop
                     && tagBucketLookupOk
                     && zeroAllocDecodeOk;
 
+                // 8. (v1.3.5): Tier 1 Boss Sync & Guest Anti-Lag Fixes
+                //    (1) Zero infinite LevelReady echo storm + SynchronizeBossPropertiesRng runs at most once per level load
+                //    (2) BossPhaseChange preserves Client patterns[] (no scramble)
+                //    (3) SyncClientBossPhaseIndex exact 1-step advancement (never skips States.Generic / never calls WinInstantly)
+                //        + Client DamageReceiver pre-gate stops high-damage Charge/Super breakthroughs
+                //    (4) ApplyRemoteBossEntitySync monotonic hostTick rejection & zero coroutine transform fighting
+                //        + UDP reliable sequence tracking pruning
+                Sync.BeginLevelReadyGate((int)Levels.Veggies);
+                Transport.InjectTestPayload(CoopProtocol.BuildLevelEvent(
+                    LevelEventType.LevelReady, (byte)PlayerId.PlayerTwo, (float)Sync.SceneLoadSequence, 0f, (int)Levels.Veggies));
+                int readySentAfterRelease = Sync.LevelReadySentCountForCurrentLevel;
+                Transport.InjectTestPayload(CoopProtocol.BuildLevelEvent(
+                    LevelEventType.LevelReady, (byte)PlayerId.PlayerTwo, (float)Sync.SceneLoadSequence, 0f, (int)Levels.Veggies));
+                Transport.InjectTestPayload(CoopProtocol.BuildLevelEvent(
+                    LevelEventType.LevelReady, (byte)(CoopProtocol.LevelReadyGoFlag | (byte)PlayerId.PlayerTwo), (float)Sync.SceneLoadSequence, 12345f, (int)Levels.Veggies));
+                Transport.InjectTestPayload(CoopProtocol.BuildLevelEvent(
+                    LevelEventType.LevelReady, (byte)PlayerId.PlayerTwo, (float)Math.Max(1, Sync.SceneLoadSequence - 1), 0f, (int)Levels.Veggies));
+                bool noEchoStorm = !Sync.IsWaitingAtLevelReadyGate
+                    && (readySentAfterRelease == 1)
+                    && (Sync.LevelReadySentCountForCurrentLevel == readySentAfterRelease);
+
+                int rngCountBefore = Sync.RngSyncCountForCurrentLevel;
+                bool midFightRngBlocked = !Sync.SynchronizeBossPropertiesRng(123456);
+                int normMin = CoopSyncController.NormalizeRngSeed(int.MinValue);
+                int normMax = CoopSyncController.NormalizeRngSeed(int.MaxValue);
+                bool seedPrecisionOk = normMin > 0 && normMax > 0
+                    && ((int)(float)normMin == normMin)
+                    && ((int)(float)normMax == normMax);
+                bool levelReadyAndRngOnceOk = noEchoStorm
+                    && midFightRngBlocked
+                    && (Sync.RngSyncCountForCurrentLevel == rngCountBefore)
+                    && seedPrecisionOk;
+
+                // (2) BossPhaseChange preserves Client patterns[] (no SynchronizeBossPropertiesRng scramble)
+                bool phaseChangePreservesPatternsOk = false;
+                System.Reflection.MethodInfo roleSetter = typeof(CoopNetworkTransport).GetProperty("Role").GetSetMethod(true);
+                if (Level.Current != null && roleSetter != null)
+                {
+                    var v135Flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly;
+                    System.Reflection.FieldInfo vPropsF = Level.Current.GetType().GetField("properties", v135Flags);
+                    object vPropsObj = vPropsF != null ? vPropsF.GetValue(Level.Current) : null;
+                    if (vPropsObj != null)
+                    {
+                        System.Reflection.PropertyInfo curStProp = vPropsObj.GetType().GetProperty("CurrentState", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+                        object curSt = curStProp != null ? curStProp.GetValue(vPropsObj, null) : null;
+                        if (curSt != null && curSt.GetType().BaseType != null)
+                        {
+                            System.Reflection.FieldInfo patsF = curSt.GetType().BaseType.GetField("patterns", v135Flags);
+                            System.Reflection.FieldInfo patIdxF = curSt.GetType().BaseType.GetField("patternIndex", v135Flags);
+                            object patsBefore = patsF != null ? patsF.GetValue(curSt) : null;
+                            int idxBefore = patIdxF != null ? (int)patIdxF.GetValue(curSt) : -1;
+                            int rngBeforePhase = Sync.RngSyncCountForCurrentLevel;
+
+                            CoopRole origRole = Transport.Role;
+                            try
+                            {
+                                roleSetter.Invoke(Transport, new object[] { CoopRole.Client });
+                                byte[] bpcPkt = CoopProtocol.BuildLevelEvent(LevelEventType.BossPhaseChange, 0, 0f, 500f, 654321);
+                                Transport.InjectTestPayload(bpcPkt);
+                            }
+                            finally
+                            {
+                                roleSetter.Invoke(Transport, new object[] { origRole });
+                            }
+
+                            object patsAfter = patsF != null ? patsF.GetValue(curSt) : null;
+                            int idxAfter = patIdxF != null ? (int)patIdxF.GetValue(curSt) : -2;
+                            phaseChangePreservesPatternsOk = object.ReferenceEquals(patsBefore, patsAfter)
+                                && idxBefore == idxAfter
+                                && Sync.RngSyncCountForCurrentLevel == rngBeforePhase
+                                && Sync.CurrentRngSeed == CoopSyncController.NormalizeRngSeed(654321);
+                        }
+                    }
+                }
+
+                // (3) SyncClientBossPhaseIndex exact 1-step advancement (Flower Generic + ChessBishop no premature WinInstantly)
+                //     + Client DamageReceiver Pre-Gate stops a 46-damage Charge shot from dropping HP below 1f!
+                LevelProperties.Flower testFlowerProps = LevelProperties.Flower.GetMode(Level.Mode.Normal);
+                int flowerStateChanges = 0;
+                bool flowerDiedPrematurely = false;
+                testFlowerProps.OnStateChange += delegate { flowerStateChanges++; };
+                testFlowerProps.OnBossDeath += delegate { flowerDiedPrematurely = true; };
+                bool flowerStepped = CoopSyncController.AdvanceBossPropertiesStateIndexForTest(
+                    testFlowerProps, 1, testFlowerProps.TotalHealth * 0.88f);
+                bool flowerGenericOk = flowerStepped
+                    && testFlowerProps.CurrentState.stateName == LevelProperties.Flower.States.Generic
+                    && flowerStateChanges == 1
+                    && !flowerDiedPrematurely
+                    && testFlowerProps.CurrentHealth >= 1f;
+
+                LevelProperties.ChessBishop testBishopProps = LevelProperties.ChessBishop.GetMode(Level.Mode.Normal);
+                int bishopStateChanges = 0;
+                bool bishopDiedPrematurely = false;
+                testBishopProps.OnStateChange += delegate { bishopStateChanges++; };
+                testBishopProps.OnBossDeath += delegate { bishopDiedPrematurely = true; };
+                bool bishopStep1 = CoopSyncController.AdvanceBossPropertiesStateIndexForTest(
+                    testBishopProps, 1, testBishopProps.TotalHealth * 0.78f);
+                bool bishopStep3 = CoopSyncController.AdvanceBossPropertiesStateIndexForTest(
+                    testBishopProps, 3, testBishopProps.TotalHealth * 0.14f);
+                bool bishopNoPrematureKoOk = bishopStep1 && bishopStep3
+                    && bishopStateChanges == 3
+                    && !bishopDiedPrematurely
+                    && testBishopProps.CurrentHealth >= 1f;
+
+                bool clientPreGateOk = false;
+                if (Level.Current != null && roleSetter != null)
+                {
+                    var allInstFlags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+                    System.Reflection.FieldInfo vPropsF2 = Level.Current.GetType().GetField("properties", allInstFlags);
+                    object vPropsObj2 = vPropsF2 != null ? vPropsF2.GetValue(Level.Current) : null;
+                    if (vPropsObj2 != null)
+                    {
+                        System.Reflection.FieldInfo hpBf = null;
+                        for (Type t = vPropsObj2.GetType(); t != null && t != typeof(object); t = t.BaseType)
+                        {
+                            hpBf = t.GetField("<CurrentHealth>k__BackingField", allInstFlags | System.Reflection.BindingFlags.DeclaredOnly);
+                            if (hpBf != null) break;
+                        }
+                        if (hpBf != null)
+                        {
+                            float origVeggiesHp = (float)hpBf.GetValue(vPropsObj2);
+                            GameObject preGateGo = new GameObject("TestClientPreGateReceiver");
+                            DamageReceiver preGateDr = preGateGo.AddComponent<DamageReceiver>();
+                            preGateDr.type = DamageReceiver.Type.Enemy;
+                            preGateDr.enabled = true;
+                            preGateDr.OnDamageTaken += delegate(DamageDealer.DamageInfo di)
+                            {
+                                if (di != null)
+                                {
+                                    float c = (float)hpBf.GetValue(vPropsObj2);
+                                    hpBf.SetValue(vPropsObj2, c - di.damage);
+                                }
+                            };
+                            Sync.HookEnemyDamageReceivers();
+                            CoopRole origRole2 = Transport.Role;
+                            try
+                            {
+                                roleSetter.Invoke(Transport, new object[] { CoopRole.Client });
+                                hpBf.SetValue(vPropsObj2, 10f);
+                                preGateDr.TakeDamage(new DamageDealer.DamageInfo(
+                                    46f, DamageDealer.Direction.Neutral, Vector2.zero, DamageDealer.DamageSource.Neutral));
+                                float hpAfterChargeShot = (float)hpBf.GetValue(vPropsObj2);
+                                clientPreGateOk = (hpAfterChargeShot >= 1f);
+                            }
+                            finally
+                            {
+                                roleSetter.Invoke(Transport, new object[] { origRole2 });
+                                hpBf.SetValue(vPropsObj2, origVeggiesHp);
+                                DestroyImmediate(preGateGo);
+                                Sync.HookEnemyDamageReceivers();
+                            }
+                        }
+                    }
+                }
+                bool oneStepPhaseAndPreGateOk = flowerGenericOk && bishopNoPrematureKoOk && clientPreGateOk;
+
+                // (4) ApplyRemoteBossEntitySync monotonic hostTick rejection & no coroutine transform fighting + UDP seq pruning
+                bool bossMonotonicAndNoWarpOk = false;
+                if (livePotato != null)
+                {
+                    Vector3 origP = livePotato.transform.position;
+                    float origHpVal;
+                    CoopSyncController.TryReadEntitySubHp(livePotato, out origHpVal);
+                    int pTypeHash = 23;
+                    string pTypeName = livePotato.GetType().Name;
+                    unchecked
+                    {
+                        for (int k = 0; k < pTypeName.Length; k++) pTypeHash = pTypeHash * 31 + pTypeName[k];
+                    }
+
+                    BossEntitySyncEntry[] mEntries = new BossEntitySyncEntry[]
+                    {
+                        new BossEntitySyncEntry
+                        {
+                            EntityKey = livePotato.GetInstanceID(),
+                            TypeHash = pTypeHash,
+                            PosX = origP.x + 280f,
+                            PosY = origP.y,
+                            ScaleX = -livePotato.transform.localScale.x,
+                            SubHp = 210f,
+                            Flags = 4
+                        }
+                    };
+                    Transport.InjectTestPayload(CoopProtocol.BuildBossEntitySync(200, mEntries, 1));
+                    float hpAfter200;
+                    CoopSyncController.TryReadEntitySubHp(livePotato, out hpAfter200);
+                    bool noTransformFight = Mathf.Abs(livePotato.transform.position.x - origP.x) < 1f;
+
+                    int snapCountBeforeStale = Sync.BossEntitySnapshotsAppliedCount;
+                    mEntries[0].SubHp = 80f;
+                    Transport.InjectTestPayload(CoopProtocol.BuildBossEntitySync(195, mEntries, 1));
+                    float hpAfterStale195;
+                    CoopSyncController.TryReadEntitySubHp(livePotato, out hpAfterStale195);
+                    bool staleRejected = (Sync.BossEntitySnapshotsAppliedCount == snapCountBeforeStale)
+                        && Mathf.Abs(hpAfterStale195 - 210f) < 0.5f;
+
+                    mEntries[0].SubHp = 140f;
+                    Transport.InjectTestPayload(CoopProtocol.BuildBossEntitySync(205, mEntries, 1));
+                    float hpAfter205;
+                    CoopSyncController.TryReadEntitySubHp(livePotato, out hpAfter205);
+                    bool newerAccepted = (Sync.BossEntitySnapshotsAppliedCount == snapCountBeforeStale + 1)
+                        && Mathf.Abs(hpAfter205 - 140f) < 0.5f;
+
+                    bossMonotonicAndNoWarpOk = noTransformFight && Mathf.Abs(hpAfter200 - 210f) < 0.5f && staleRejected && newerAccepted;
+
+                    livePotato.transform.position = origP;
+                    if (origHpVal > 0f)
+                        CoopSyncController.TryWriteEntitySubHp(livePotato, origHpVal);
+                }
+                else
+                {
+                    bossMonotonicAndNoWarpOk = true;
+                }
+
+                for (uint s = 1; s <= 2200; s++)
+                {
+                    Transport.TrackReceivedReliableSeq(s);
+                }
+                bool udpSeqPrunedOk = (Transport.TrackedReliableSeqCount <= 2048)
+                    && !Transport.TrackReceivedReliableSeq(2199)
+                    && !Transport.TrackReceivedReliableSeq(1);
+
+                bool v135FixesVerified = levelReadyAndRngOnceOk
+                    && phaseChangePreservesPatternsOk
+                    && oneStepPhaseAndPreGateOk
+                    && bossMonotonicAndNoWarpOk
+                    && udpSeqPrunedOk;
+
+                CupheadCoopBootstrapper.Log(string.Format(
+                    "[CoopDiag] v135FixesVerified={0} (levelReadyAndRngOnce={1}, phasePreservesPatterns={2}, oneStepAndPreGate={3}[flower={4},bishop={5},preGate={6}], bossMonotonicNoWarp={7}, udpSeqPruned={8})",
+                    v135FixesVerified,
+                    levelReadyAndRngOnceOk,
+                    phaseChangePreservesPatternsOk,
+                    oneStepPhaseAndPreGateOk,
+                    flowerGenericOk,
+                    bishopNoPrematureKoOk,
+                    clientPreGateOk,
+                    bossMonotonicAndNoWarpOk,
+                    udpSeqPrunedOk));
+
                 return string.Format(
-                    "{{\"ok\":true,\"pauseLeaveProtected\":{0},\"loadoutSynced\":{1},\"inventorySynced\":{2},\"kdPacketValid\":{3},\"eventsValid\":{4},\"levelReadyGateVerified\":{5},\"pauseSyncVerified\":{6},\"sceneRequestVerified\":{7},\"worldSaveMirrorVerified\":{8},\"dlcAndVersionGuardVerified\":{9},\"coldLaunchInviteVerified\":{10},\"autoReconnectVerified\":{11},\"knockoutGateVerified\":{12},\"localizationVerified\":{13},\"updateCheckParserVerified\":{14},\"mapBridgeRefreshVerified\":{15},\"noDeadPlayerCloneVerified\":{16},\"remoteDamageGuardAndDeathSyncVerified\":{17},\"bossPatternRngSyncVerified\":{18},\"richPresenceVerified\":{19},\"copyLogVerified\":{20},\"npcDialogueAutoPosVerified\":{21},\"staleDeathRetryGuardVerified\":{22},\"v130PacketsVerified\":{23},\"mapTetherAndBoatmanGuardVerified\":{24},\"v132FixesVerified\":{25},\"v133FixesVerified\":{26},\"v134FixesVerified\":{27}}}",
+                    "{{\"ok\":true,\"pauseLeaveProtected\":{0},\"loadoutSynced\":{1},\"inventorySynced\":{2},\"kdPacketValid\":{3},\"eventsValid\":{4},\"levelReadyGateVerified\":{5},\"pauseSyncVerified\":{6},\"sceneRequestVerified\":{7},\"worldSaveMirrorVerified\":{8},\"dlcAndVersionGuardVerified\":{9},\"coldLaunchInviteVerified\":{10},\"autoReconnectVerified\":{11},\"knockoutGateVerified\":{12},\"localizationVerified\":{13},\"updateCheckParserVerified\":{14},\"mapBridgeRefreshVerified\":{15},\"noDeadPlayerCloneVerified\":{16},\"remoteDamageGuardAndDeathSyncVerified\":{17},\"bossPatternRngSyncVerified\":{18},\"richPresenceVerified\":{19},\"copyLogVerified\":{20},\"npcDialogueAutoPosVerified\":{21},\"staleDeathRetryGuardVerified\":{22},\"v130PacketsVerified\":{23},\"mapTetherAndBoatmanGuardVerified\":{24},\"v132FixesVerified\":{25},\"v133FixesVerified\":{26},\"v134FixesVerified\":{27},\"v135FixesVerified\":{28}}}",
                     pauseLeaveProtected ? "true" : "false",
                     loadoutSynced ? "true" : "false",
                     inventorySynced ? "true" : "false",
@@ -1258,7 +1510,8 @@ namespace CupheadCoop
                     mapTetherAndBoatmanGuardVerified ? "true" : "false",
                     v132FixesVerified ? "true" : "false",
                     v133FixesVerified ? "true" : "false",
-                    v134FixesVerified ? "true" : "false");
+                    v134FixesVerified ? "true" : "false",
+                    v135FixesVerified ? "true" : "false");
             }
             catch (Exception ex)
             {

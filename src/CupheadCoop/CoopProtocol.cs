@@ -260,7 +260,8 @@ namespace CupheadCoop
     public static class CoopProtocol
     {
         public const uint ProtocolVersion = 2;
-        public const string ModVersion = "1.3.4";
+        public const string ModVersion = "1.3.5";
+        public const byte LevelReadyGoFlag = 0x80;
 
         public static byte[] BuildHandshake(
             uint epoch,
