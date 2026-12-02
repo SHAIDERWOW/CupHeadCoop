@@ -36,7 +36,57 @@ namespace CupheadCoop
         BossEntitySync = 21,
         EntityDamageSync = 22,
         FullResyncRequest = 23,
+        ShopPurchase = 24,
+        MapDialogueSync = 25,
+        BossPatternSync = 26,
         UdpAck = 250
+    }
+
+    public enum MapDialogueSyncAction : byte
+    {
+        MapStart = 1,
+        Advance = 2,
+        ChoiceCursor = 3,
+        End = 4,
+        BarbershopStop = 5,
+        NotificationDismiss = 6
+    }
+
+    public enum BossPatternKind : byte
+    {
+        Baroness = 1,
+        Clown = 2
+    }
+
+    public enum BaronessPatternSubOp : byte
+    {
+        JellybeanSpawn = 1,
+        BaronessShotgun = 2,
+        PeppermintTrigger = 3,
+        HeadToss = 4,
+        HeadRedirect = 5,
+        CastlePhaseGate = 6,
+        MiniBossDying = 7,
+        WaffleSync = 8,
+        CandyCornSync = 9,
+        GumballSync = 10,
+        CupcakeSync = 11,
+        JawbreakerSync = 12
+    }
+
+    public enum ClownPatternSubOp : byte
+    {
+        CoasterSpawn = 1,
+        CoasterLeft = 2,
+        BumperPose = 3,
+        DuckSpawn = 4,
+        DuckBombDrop = 5,
+        StartHelium = 6,
+        DogSpawn = 7,
+        HorsePose = 8,
+        HorseshoeSpawn = 9,
+        StartSwing = 10,
+        PenguinShot = 11
     }
 
     public enum HandshakeStage : byte
@@ -111,7 +161,61 @@ namespace CupheadCoop
         PlaneShrunk = 1 << 9,
         MapScene = 1 << 10,
         PlaneScene = 1 << 11,
-        MapStationary = 1 << 12
+        MapStationary = 1 << 12,
+        MapSecretPath = 1 << 13
+    }
+
+    public struct BossPatternSyncPacket
+    {
+        public byte BossKind;
+        public byte SubOp;
+        public byte Flags;
+        public byte ExtraByte;
+        public int Int0;
+        public int Int1;
+        public float Float0;
+        public float Float1;
+        public float Float2;
+        public float Float3;
+        public float Float4;
+        public byte FieldMask;
+
+        public static bool TryDeserializeFromBytes(byte[] data, int length, out BossPatternSyncPacket pkt)
+        {
+            pkt = new BossPatternSyncPacket();
+            if (data == null || length < 6 || data[0] != (byte)PacketType.BossPatternSync)
+                return false;
+
+            pkt.BossKind = data[1];
+            pkt.SubOp = data[2];
+            pkt.Flags = data[3];
+            pkt.ExtraByte = data[4];
+            byte mask = data[5];
+            pkt.FieldMask = mask;
+
+            int pos = 6;
+            if ((mask & 1) != 0)
+            {
+                if (pos + 4 > length) return false;
+                pkt.Int0 = BitConverter.ToInt32(data, pos);
+                pos += 4;
+            }
+            if ((mask & 2) != 0)
+            {
+                if (pos + 4 > length) return false;
+                pkt.Int1 = BitConverter.ToInt32(data, pos);
+                pos += 4;
+            }
+            int floatCount = (mask >> 2) & 0x7;
+            if (floatCount > 5 || pos + floatCount * 4 > length)
+                return false;
+            if (floatCount >= 1) { pkt.Float0 = BitConverter.ToSingle(data, pos); pos += 4; }
+            if (floatCount >= 2) { pkt.Float1 = BitConverter.ToSingle(data, pos); pos += 4; }
+            if (floatCount >= 3) { pkt.Float2 = BitConverter.ToSingle(data, pos); pos += 4; }
+            if (floatCount >= 4) { pkt.Float3 = BitConverter.ToSingle(data, pos); pos += 4; }
+            if (floatCount >= 5) { pkt.Float4 = BitConverter.ToSingle(data, pos); pos += 4; }
+            return true;
+        }
     }
 
     public struct MausoleumGhostEntry
@@ -183,8 +287,11 @@ namespace CupheadCoop
         [ThreadStatic]
         private static BinaryWriter _sharedWriter;
 
-        public byte[] Serialize()
+        public int SerializeInto(byte[] dst)
         {
+            if (dst == null || dst.Length < WireSize)
+                return 0;
+
             if (_sharedStream == null || _sharedWriter == null)
             {
                 _sharedStream = new MemoryStream(48);
@@ -209,8 +316,14 @@ namespace CupheadCoop
             _sharedWriter.Write(CurrentWeaponId);
 
             int len = (int)_sharedStream.Position;
-            byte[] result = new byte[len];
-            Buffer.BlockCopy(_sharedStream.GetBuffer(), 0, result, 0, len);
+            Buffer.BlockCopy(_sharedStream.GetBuffer(), 0, dst, 0, len);
+            return len;
+        }
+
+        public byte[] Serialize()
+        {
+            byte[] result = new byte[WireSize];
+            SerializeInto(result);
             return result;
         }
 
@@ -259,8 +372,8 @@ namespace CupheadCoop
 
     public static class CoopProtocol
     {
-        public const uint ProtocolVersion = 2;
-        public const string ModVersion = "1.3.5";
+        public const uint ProtocolVersion = 3;
+        public const string ModVersion = "1.3.6";
         public const byte LevelReadyGoFlag = 0x80;
 
         public static byte[] BuildHandshake(
@@ -446,6 +559,54 @@ namespace CupheadCoop
             }
         }
 
+        public static byte[] BuildInventorySync(
+            int[] p1Weapons,
+            int[] p1Supers,
+            int[] p1Charms,
+            int[] p2Weapons,
+            int[] p2Supers,
+            int[] p2Charms,
+            int coinsP1,
+            int coinsP2)
+        {
+            using (MemoryStream ms = new MemoryStream(256))
+            using (BinaryWriter bw = new BinaryWriter(ms))
+            {
+                bw.Write((byte)PacketType.InventorySync);
+                bw.Write(coinsP1);
+                bw.Write(coinsP2);
+
+                int p1wLen = p1Weapons != null ? p1Weapons.Length : 0;
+                bw.Write((ushort)p1wLen);
+                for (int i = 0; i < p1wLen; i++) bw.Write(p1Weapons[i]);
+
+                int p1sLen = p1Supers != null ? p1Supers.Length : 0;
+                bw.Write((ushort)p1sLen);
+                for (int i = 0; i < p1sLen; i++) bw.Write(p1Supers[i]);
+
+                int p1cLen = p1Charms != null ? p1Charms.Length : 0;
+                bw.Write((ushort)p1cLen);
+                for (int i = 0; i < p1cLen; i++) bw.Write(p1Charms[i]);
+
+                // Trailing flag + separate P2 inventory lists (v1.3.6 independent P1/P2 wallets & items)
+                bw.Write((byte)1);
+
+                int p2wLen = p2Weapons != null ? p2Weapons.Length : 0;
+                bw.Write((ushort)p2wLen);
+                for (int i = 0; i < p2wLen; i++) bw.Write(p2Weapons[i]);
+
+                int p2sLen = p2Supers != null ? p2Supers.Length : 0;
+                bw.Write((ushort)p2sLen);
+                for (int i = 0; i < p2sLen; i++) bw.Write(p2Supers[i]);
+
+                int p2cLen = p2Charms != null ? p2Charms.Length : 0;
+                bw.Write((ushort)p2cLen);
+                for (int i = 0; i < p2cLen; i++) bw.Write(p2Charms[i]);
+
+                return ms.ToArray();
+            }
+        }
+
         public static byte[] BuildAchievementSync(AchievementSyncKind kind, string id, int intValue, float floatValue)
         {
             using (MemoryStream ms = new MemoryStream(64))
@@ -580,13 +741,14 @@ namespace CupheadCoop
             }
         }
 
-        public static byte[] BuildEnemySync(bool isHostSnapshot, EnemySyncEntry[] entries, int count)
+        public static byte[] BuildEnemySync(bool isHostSnapshot, EnemySyncEntry[] entries, int count, uint tick = 0)
         {
             int safeCount = (entries != null) ? Math.Min(count, entries.Length) : 0;
-            using (MemoryStream ms = new MemoryStream(8 + safeCount * 22))
+            using (MemoryStream ms = new MemoryStream(12 + safeCount * 22))
             using (BinaryWriter bw = new BinaryWriter(ms))
             {
                 bw.Write((byte)PacketType.EnemySync);
+                bw.Write(tick);
                 bw.Write(isHostSnapshot);
                 bw.Write((ushort)safeCount);
                 for (int i = 0; i < safeCount; i++)
@@ -658,6 +820,81 @@ namespace CupheadCoop
                 bw.Write((byte)PacketType.FullResyncRequest);
                 bw.Write(requesterPlayerId);
                 bw.Write(activeLevelId);
+                return ms.ToArray();
+            }
+        }
+
+        public static byte[] BuildShopPurchase(byte playerId, byte itemType, int itemId, int remainingCoins)
+        {
+            using (MemoryStream ms = new MemoryStream(11))
+            using (BinaryWriter bw = new BinaryWriter(ms))
+            {
+                bw.Write((byte)PacketType.ShopPurchase);
+                bw.Write(playerId);
+                bw.Write(itemType);
+                bw.Write(itemId);
+                bw.Write(remainingCoins);
+                return ms.ToArray();
+            }
+        }
+
+        public static byte[] BuildMapDialogueSync(
+            MapDialogueSyncAction action,
+            int dialogueId,
+            byte initiatorPlayerId,
+            sbyte choiceIndex,
+            float posX,
+            float posY)
+        {
+            using (MemoryStream ms = new MemoryStream(16))
+            using (BinaryWriter bw = new BinaryWriter(ms))
+            {
+                bw.Write((byte)PacketType.MapDialogueSync);
+                bw.Write((byte)action);
+                bw.Write(dialogueId);
+                bw.Write(initiatorPlayerId);
+                bw.Write(choiceIndex);
+                bw.Write(posX);
+                bw.Write(posY);
+                return ms.ToArray();
+            }
+        }
+
+        public static byte[] BuildBossPatternSync(
+            byte bossKind,
+            byte subOp,
+            byte flags = 0,
+            byte extraByte = 0,
+            bool hasInt0 = false,
+            int int0 = 0,
+            bool hasInt1 = false,
+            int int1 = 0,
+            int floatCount = 0,
+            float f0 = 0f,
+            float f1 = 0f,
+            float f2 = 0f,
+            float f3 = 0f,
+            float f4 = 0f)
+        {
+            int clampedFloats = floatCount < 0 ? 0 : (floatCount > 5 ? 5 : floatCount);
+            byte mask = (byte)((hasInt0 ? 1 : 0) | (hasInt1 ? 2 : 0) | ((clampedFloats & 0x7) << 2));
+            int size = 6 + (hasInt0 ? 4 : 0) + (hasInt1 ? 4 : 0) + clampedFloats * 4;
+            using (MemoryStream ms = new MemoryStream(size))
+            using (BinaryWriter bw = new BinaryWriter(ms))
+            {
+                bw.Write((byte)PacketType.BossPatternSync);
+                bw.Write(bossKind);
+                bw.Write(subOp);
+                bw.Write(flags);
+                bw.Write(extraByte);
+                bw.Write(mask);
+                if (hasInt0) bw.Write(int0);
+                if (hasInt1) bw.Write(int1);
+                if (clampedFloats >= 1) bw.Write(f0);
+                if (clampedFloats >= 2) bw.Write(f1);
+                if (clampedFloats >= 3) bw.Write(f2);
+                if (clampedFloats >= 4) bw.Write(f3);
+                if (clampedFloats >= 5) bw.Write(f4);
                 return ms.ToArray();
             }
         }

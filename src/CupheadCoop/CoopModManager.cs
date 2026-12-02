@@ -45,6 +45,7 @@ namespace CupheadCoop
         private float _logCopiedFeedbackUntil;
         private float _codeCopiedFeedbackUntil;
         private float _resyncFeedbackUntil;
+        private float _f9HintUntilTime = -100f;
 
         // Asynchronous GitHub Update Checker state
         private bool _updateCheckCompleted;
@@ -311,6 +312,18 @@ namespace CupheadCoop
             {
                 Sync.OnSceneLoaded(sceneName);
             }
+            // v1.3.6 (GL-4): Auto-collapse the F9 overlay when connected and entering a gameplay level
+            // so Guest never pays IMGUI string GC churn during boss fights!
+            if (Transport != null && Transport.IsConnected && !string.IsNullOrEmpty(sceneName)
+                && sceneName.StartsWith("scene_level_", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_showMenu)
+                {
+                    _showMenu = false;
+                    Cursor.visible = false;
+                }
+                _f9HintUntilTime = Time.unscaledTime + 5.0f;
+            }
             UpdateSteamRichPresence(true);
         }
 
@@ -394,6 +407,10 @@ namespace CupheadCoop
 
         private void LateUpdate()
         {
+            if (Sync != null)
+            {
+                Sync.ApplyMapMotorVelocityLeash();
+            }
             if (_showMenu)
             {
                 Cursor.visible = true;
@@ -428,6 +445,7 @@ namespace CupheadCoop
                     if (!string.IsNullOrEmpty(cmd))
                     {
                         string resp = HandleBridgeCommand(cmd);
+                        CupheadCoopBootstrapper.FlushLog();
                         File.WriteAllText(respPath, resp, new UTF8Encoding(false));
                     }
                 }
@@ -765,13 +783,13 @@ namespace CupheadCoop
                     bool completedLevelEnabled = toEnable.activeSelf && !toDisable.activeSelf;
                     vegData.completed = origCompleted;
 
-                    // Verify 33-coin singleplayer P2 unspent coin inflation guard (P1=0, P2=33 -> both become 0)
+                    // v1.3.6 (Bug #3): Verify independent wallets (P1=0, P2=33 -> zero P1 inflation AND zero P2 coin wipe!)
                     int origC1 = PlayerData.Data.GetCurrency(PlayerId.PlayerOne);
                     int origC2 = PlayerData.Data.GetCurrency(PlayerId.PlayerTwo);
                     CoopSyncController.SetPlayerCurrencyExact(PlayerId.PlayerOne, 0);
                     CoopSyncController.SetPlayerCurrencyExact(PlayerId.PlayerTwo, 33);
                     Sync.MirrorAndSyncPlayerInventories(false);
-                    bool no33CoinInflation = (PlayerData.Data.GetCurrency(PlayerId.PlayerOne) == 0 && PlayerData.Data.GetCurrency(PlayerId.PlayerTwo) == 0);
+                    bool no33CoinInflation = (PlayerData.Data.GetCurrency(PlayerId.PlayerOne) == 0 && PlayerData.Data.GetCurrency(PlayerId.PlayerTwo) == 33);
                     CoopSyncController.SetPlayerCurrencyExact(PlayerId.PlayerOne, origC1);
                     CoopSyncController.SetPlayerCurrencyExact(PlayerId.PlayerTwo, origC2);
 
@@ -1481,8 +1499,643 @@ namespace CupheadCoop
                     bossMonotonicAndNoWarpOk,
                     udpSeqPrunedOk));
 
+                // =========================================================================
+                // NEW v1.3.6 UNIFIED VERIFICATIONS (neon3265 Overworld #1/#2/#3 + folke2008 Boss/Lag/Version)
+                // =========================================================================
+                var v136Flags = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static;
+
+                // 9a. Overworld Bug #1: Map Remote Physics Isolation, Safe Spawn Wall Check, Velocity Leash, MapSecretPath
+                bool mapRemotePhysicsIsolated = false;
+                bool mapTetherBlockedInEvent = false;
+                bool equipAndStartUiBlockedInDialogue = false;
+                {
+                    GameObject fakeMapGo = new GameObject("TestFakeMap");
+                    fakeMapGo.SetActive(false);
+                    Map fakeMap = fakeMapGo.AddComponent<Map>();
+                    GameObject mp0Go = new GameObject("TestMapP0");
+                    mp0Go.SetActive(false);
+                    mp0Go.layer = 8;
+                    Rigidbody2D rb0 = mp0Go.AddComponent<Rigidbody2D>();
+                    rb0.bodyType = RigidbodyType2D.Dynamic;
+                    rb0.collisionDetectionMode = CollisionDetectionMode2D.Discrete;
+                    CircleCollider2D col0 = mp0Go.AddComponent<CircleCollider2D>();
+                    col0.radius = 0.15f;
+                    col0.isTrigger = false;
+                    MapPlayerController mp0 = mp0Go.AddComponent<MapPlayerController>();
+
+                    GameObject mp1Go = new GameObject("TestMapP1");
+                    mp1Go.SetActive(false);
+                    mp1Go.layer = 8;
+                    Rigidbody2D rb1 = mp1Go.AddComponent<Rigidbody2D>();
+                    rb1.bodyType = RigidbodyType2D.Dynamic;
+                    CircleCollider2D col1 = mp1Go.AddComponent<CircleCollider2D>();
+                    col1.radius = 0.15f;
+                    col1.isTrigger = false;
+                    MapPlayerController mp1 = mp1Go.AddComponent<MapPlayerController>();
+
+                    System.Reflection.FieldInfo mapPlayersBf = typeof(Map).GetField("<players>k__BackingField", v136Flags);
+                    if (mapPlayersBf != null) mapPlayersBf.SetValue(fakeMap, new MapPlayerController[] { mp0, mp1 });
+                    fakeMap.CurrentState = Map.State.Ready;
+
+                    System.Reflection.FieldInfo mapCurBf = typeof(Map).GetField("<Current>k__BackingField", v136Flags);
+                    Map origMap = Map.Current;
+                    try
+                    {
+                        if (mapCurBf != null) mapCurBf.SetValue(null, fakeMap);
+                        Sync.ConfigureLocalAndRemoteInputs();
+                        bool localDynamic = rb0.bodyType == RigidbodyType2D.Dynamic
+                            && rb0.collisionDetectionMode == CollisionDetectionMode2D.Continuous
+                            && !col0.isTrigger;
+                        bool remoteIso = rb1.bodyType == RigidbodyType2D.Kinematic
+                            && col1.isTrigger
+                            && Physics2D.GetIgnoreCollision(col0, col1);
+                        mapRemotePhysicsIsolated = localDynamic && remoteIso;
+
+                        // Bug #2 guard: Tether MUST be blocked during Map.State.Event even at dist > 15!
+                        fakeMap.CurrentState = Map.State.Event;
+                        mp0Go.transform.position = Vector3.zero;
+                        mp1Go.transform.position = new Vector3(15f, 0f, 0f);
+                        bool tetherBlocked = !Sync.EnforceMapPlayersAndCameraTether(false)
+                            && Mathf.Abs(mp1Go.transform.position.x - 15f) < 0.01f;
+                        mapTetherBlockedInEvent = tetherBlocked;
+
+                        // Bug #2 guard: EquipMenu & MapLevelSelect blocked during Map.State.Event / active dialogue
+                        bool wasStartOpen = Sync.IsRemoteMapStartUiOpen;
+                        Sync.ApplyRemoteMapLevelSelectSync(1, true, "Slime", (int)Level.Mode.Normal, 0);
+                        bool startBlocked = (Sync.IsRemoteMapStartUiOpen == wasStartOpen);
+                        CoopSyncController.ForceDialogueOpenForTest = true;
+                        Sync.ApplyRemoteEquipMenuSync(true, 1, 0, 0, 0, 0, 0, false, (int)Weapon.level_weapon_peashot, 0, 0, 0);
+                        bool equipBlocked = (AbstractEquipUI.Current == null || AbstractEquipUI.Current.CurrentState != AbstractEquipUI.ActiveState.Active);
+                        CoopSyncController.ForceDialogueOpenForTest = false;
+                        equipAndStartUiBlockedInDialogue = startBlocked && equipBlocked;
+                    }
+                    finally
+                    {
+                        CoopSyncController.ForceDialogueOpenForTest = false;
+                        if (mapCurBf != null) mapCurBf.SetValue(null, origMap);
+                        DestroyImmediate(mp0Go);
+                        DestroyImmediate(mp1Go);
+                        DestroyImmediate(fakeMapGo);
+                    }
+                }
+
+                bool mapSafeSpawnAvoidsWall = false;
+                {
+                    GameObject wallGo = new GameObject("TestMapWall");
+                    wallGo.layer = 0;
+                    EdgeCollider2D wallEdge = wallGo.AddComponent<EdgeCollider2D>();
+                    wallEdge.isTrigger = false;
+                    wallEdge.points = new Vector2[] { new Vector2(0.3f, -2.0f), new Vector2(0.3f, 2.0f) };
+                    Physics2D.SyncTransforms();
+                    try
+                    {
+                        Vector3 safePos = CoopSyncController.FindSafeNearbyMapPosition(Vector3.zero, null);
+                        mapSafeSpawnAvoidsWall = !(safePos.x > 0.3f && Mathf.Abs(safePos.y) < 0.25f);
+                    }
+                    finally
+                    {
+                        DestroyImmediate(wallGo);
+                        Physics2D.SyncTransforms();
+                    }
+                }
+
+                bool mapVelocityLeashClampsOutwardOnly = false;
+                {
+                    Vector2 outClampedX, inPreserved, outClampedY;
+                    bool c1 = CoopSyncController.ClampOutwardMapVelocity(new Vector2(10.5f, 0f), Vector2.zero, new Vector2(2.5f, 1.5f), out outClampedX);
+                    bool c2 = CoopSyncController.ClampOutwardMapVelocity(new Vector2(10.5f, 0f), Vector2.zero, new Vector2(-2.5f, 0f), out inPreserved);
+                    bool c3 = CoopSyncController.ClampOutwardMapVelocity(new Vector2(0f, 5.8f), Vector2.zero, new Vector2(1.0f, 2.5f), out outClampedY);
+                    mapVelocityLeashClampsOutwardOnly = c1 && Mathf.Abs(outClampedX.x) < 0.001f && Mathf.Abs(outClampedX.y - 1.5f) < 0.001f
+                        && !c2 && Mathf.Abs(inPreserved.x - (-2.5f)) < 0.001f
+                        && c3 && Mathf.Abs(outClampedY.y) < 0.001f && Mathf.Abs(outClampedY.x - 1.0f) < 0.001f;
+                }
+
+                bool mapSecretPathFlagOk = false;
+                {
+                    PlayerStatePacket secPkt = new PlayerStatePacket
+                    {
+                        Tick = 888,
+                        PlayerIdByte = 1,
+                        Flags = PlayerStateFlags.MapScene | PlayerStateFlags.MapSecretPath
+                    };
+                    byte[] secBytes = secPkt.Serialize();
+                    PlayerStatePacket secDec = PlayerStatePacket.DeserializeFromBytes(secBytes);
+                    mapSecretPathFlagOk = (PlayerStatePacket.WireSize == 38)
+                        && (secBytes.Length == 38)
+                        && ((secDec.Flags & PlayerStateFlags.MapSecretPath) != 0);
+                }
+
+                // 9b. Overworld Bug #2: MapDialogueSync 6-action round-trip, Dialoguer deferral, Cutscene.Load mappings, in-level single-end guard
+                bool mapDialoguePacketsOk = true;
+                for (byte act = 1; act <= 6; act++)
+                {
+                    byte[] dp = CoopProtocol.BuildMapDialogueSync((MapDialogueSyncAction)act, 42 + act, 1, (sbyte)(act - 2), 1.5f, -2.5f);
+                    if (dp == null || dp.Length != 16 || dp[0] != (byte)PacketType.MapDialogueSync || dp[1] != act)
+                    {
+                        mapDialoguePacketsOk = false;
+                        break;
+                    }
+                    using (MemoryStream dms = new MemoryStream(dp))
+                    using (BinaryReader dbr = new BinaryReader(dms))
+                    {
+                        dbr.ReadByte();
+                        byte rAct = dbr.ReadByte();
+                        int rId = dbr.ReadInt32();
+                        byte rInit = dbr.ReadByte();
+                        sbyte rChoice = dbr.ReadSByte();
+                        float rx = dbr.ReadSingle();
+                        float ry = dbr.ReadSingle();
+                        if (rAct != act || rId != 42 + act || rInit != 1 || rChoice != (sbyte)(act - 2)
+                            || Mathf.Abs(rx - 1.5f) > 0.01f || Mathf.Abs(ry - (-2.5f)) > 0.01f)
+                        {
+                            mapDialoguePacketsOk = false;
+                            break;
+                        }
+                    }
+                }
+
+                bool dialoguerMirrorDeferredOk = false;
+                if (PlayerData.Initialized && PlayerData.Data != null)
+                {
+                    CoopSyncController.ForceDialogueOpenForTest = true;
+                    try
+                    {
+                        byte[] compressedDlg;
+                        using (MemoryStream rawMs = new MemoryStream())
+                        {
+                            using (GZipStream gz = new GZipStream(rawMs, CompressionMode.Compress, true))
+                            using (BinaryWriter bw = new BinaryWriter(gz, Encoding.UTF8))
+                            {
+                                bw.Write(string.Empty);
+                                bw.Write("<deferred_test/>");
+                            }
+                            compressedDlg = rawMs.ToArray();
+                        }
+                        Sync.ApplyWorldSaveMirrorBytes(0, compressedDlg);
+                        dialoguerMirrorDeferredOk = (!Dialoguer.ready) || (Sync.DeferredDialoguerXml == "<deferred_test/>");
+                    }
+                    finally
+                    {
+                        CoopSyncController.ForceDialogueOpenForTest = false;
+                        System.Reflection.FieldInfo defXmlF = typeof(CoopSyncController).GetField("_deferredDialoguerXml", v136Flags);
+                        if (defXmlF != null) defXmlF.SetValue(Sync, string.Empty);
+                        CoopOnlineInterface.SuppressClientDiskSave = false;
+                    }
+                }
+
+                bool cutsceneLoadMappingsOk = false;
+                {
+                    System.Reflection.FieldInfo sceneAfterF = typeof(Cutscene).GetField("sceneAfterCutscene", v136Flags);
+                    object origAfter = sceneAfterF != null ? sceneAfterF.GetValue(null) : null;
+                    try
+                    {
+                        bool m1 = CoopSyncController.TryConfigureCutsceneForScene("scene_cutscene_dlc_intro", false);
+                        Scenes a1 = sceneAfterF != null ? (Scenes)sceneAfterF.GetValue(null) : Scenes.scene_start;
+                        bool m2 = CoopSyncController.TryConfigureCutsceneForScene("scene_cutscene_dlc_saltbaker_prebattle", false);
+                        Scenes a2 = sceneAfterF != null ? (Scenes)sceneAfterF.GetValue(null) : Scenes.scene_start;
+                        cutsceneLoadMappingsOk = m1 && a1 == Scenes.scene_level_kitchen
+                            && m2 && a2 == Scenes.scene_level_saltbaker;
+                    }
+                    finally
+                    {
+                        if (sceneAfterF != null && origAfter != null) sceneAfterF.SetValue(null, origAfter);
+                    }
+                }
+
+                bool inLevelSingleEndGuardOk = false;
+                {
+                    GameObject dipGo = new GameObject("TestSingleEndDip");
+                    dipGo.SetActive(false);
+                    DialogueInteractionPoint dip = dipGo.AddComponent<DialogueInteractionPoint>();
+                    System.Reflection.FieldInfo dlgPropsF = typeof(AbstractLevelInteractiveEntity).GetField("dialogueProperties", v136Flags);
+                    System.Reflection.FieldInfo convF = typeof(DialogueInteractionPoint).GetField("conversationIsActive", v136Flags);
+                    System.Reflection.FieldInfo onEndQueueF = typeof(DialogueInteractionPoint).GetField("onEndedActionQueue", v136Flags);
+                    try
+                    {
+                        if (dlgPropsF != null) dlgPropsF.SetValue(dip, new AbstractUIInteractionDialogue.Properties());
+                        dip.dialogueInteraction = (DialoguerDialogues)0;
+                        int endInvokeCount = 0;
+                        System.Collections.Generic.List<Action> endQueue = new System.Collections.Generic.List<Action>();
+                        endQueue.Add(delegate { endInvokeCount++; });
+                        if (onEndQueueF != null) onEndQueueF.SetValue(dip, endQueue);
+                        if (convF != null) convF.SetValue(dip, true);
+                        dipGo.SetActive(true);
+
+                        Sync.ApplyRemoteDialogueSync(2, 0, 0f, 0f, 0f);
+                        bool clearedFirst = convF == null || !(bool)convF.GetValue(dip);
+                        // Re-add an action and invoke again while conversationIsActive == false -> must NOT double-invoke!
+                        endQueue.Add(delegate { endInvokeCount++; });
+                        Sync.ApplyRemoteDialogueSync(2, 0, 0f, 0f, 0f);
+                        inLevelSingleEndGuardOk = clearedFirst && (endInvokeCount == 1);
+                    }
+                    finally
+                    {
+                        DestroyImmediate(dipGo);
+                    }
+                }
+
+                // 9c. Overworld Bug #3: Independent Wallets, Transactional ShopPurchase (P2-only, P1-only, anti-inflation), 8-arg InventorySync & SaveProgressSync
+                bool shopPurchaseAndIndependentWalletsOk = false;
+                if (PlayerData.Initialized && PlayerData.Data != null)
+                {
+                    int saveC1 = PlayerData.Data.GetCurrency(PlayerId.PlayerOne);
+                    int saveC2 = PlayerData.Data.GetCurrency(PlayerId.PlayerTwo);
+                    System.Reflection.FieldInfo pdInvsF = typeof(PlayerData).GetField("inventories", v136Flags);
+                    object invsObj = pdInvsF != null ? pdInvsF.GetValue(PlayerData.Data) : null;
+                    object invP1Obj = invsObj != null ? invsObj.GetType().GetField("playerOne", v136Flags).GetValue(invsObj) : null;
+                    object invP2Obj = invsObj != null ? invsObj.GetType().GetField("playerTwo", v136Flags).GetValue(invsObj) : null;
+                    System.Collections.IList w1List = invP1Obj != null ? invP1Obj.GetType().GetField("_weapons", v136Flags).GetValue(invP1Obj) as System.Collections.IList : null;
+                    System.Collections.IList w2List = invP2Obj != null ? invP2Obj.GetType().GetField("_weapons", v136Flags).GetValue(invP2Obj) as System.Collections.IList : null;
+                    System.Collections.IList c1List = invP1Obj != null ? invP1Obj.GetType().GetField("_charms", v136Flags).GetValue(invP1Obj) as System.Collections.IList : null;
+                    System.Collections.IList c2List = invP2Obj != null ? invP2Obj.GetType().GetField("_charms", v136Flags).GetValue(invP2Obj) as System.Collections.IList : null;
+
+                    System.Collections.ArrayList origW1 = w1List != null ? new System.Collections.ArrayList(w1List) : null;
+                    System.Collections.ArrayList origW2 = w2List != null ? new System.Collections.ArrayList(w2List) : null;
+                    System.Collections.ArrayList origC1List = c1List != null ? new System.Collections.ArrayList(c1List) : null;
+                    System.Collections.ArrayList origC2List = c2List != null ? new System.Collections.ArrayList(c2List) : null;
+
+                    try
+                    {
+                        if (w1List != null) w1List.Remove(Weapon.level_weapon_spreadshot);
+                        if (w2List != null) w2List.Remove(Weapon.level_weapon_spreadshot);
+                        if (w1List != null) w1List.Remove(Weapon.level_weapon_homing);
+                        if (w2List != null) w2List.Remove(Weapon.level_weapon_homing);
+                        if (c1List != null) c1List.Remove(Charm.charm_parry_plus);
+                        if (c2List != null) c2List.Remove(Charm.charm_parry_plus);
+                        if (c1List != null) c1List.Remove(Charm.charm_pit_saver);
+                        if (c2List != null) c2List.Remove(Charm.charm_pit_saver);
+
+                        // P2 buys 4-coin Spreadshot -> P1 stays at 4, P2 drops to 0, ONLY P2 gets Spreadshot
+                        CoopSyncController.SetPlayerCurrencyExact(PlayerId.PlayerOne, 4);
+                        CoopSyncController.SetPlayerCurrencyExact(PlayerId.PlayerTwo, 4);
+                        byte[] p2BuyPkt = CoopProtocol.BuildShopPurchase((byte)PlayerId.PlayerTwo, (byte)ItemType.Weapon, (int)Weapon.level_weapon_spreadshot, 0);
+                        Transport.InjectTestPayload(p2BuyPkt);
+                        bool p2OnlyOk = (p2BuyPkt.Length == 11)
+                            && PlayerData.Data.GetCurrency(PlayerId.PlayerOne) == 4
+                            && PlayerData.Data.GetCurrency(PlayerId.PlayerTwo) == 0
+                            && PlayerData.Data.IsUnlocked(PlayerId.PlayerTwo, Weapon.level_weapon_spreadshot)
+                            && !PlayerData.Data.IsUnlocked(PlayerId.PlayerOne, Weapon.level_weapon_spreadshot);
+
+                        // P1 buys 3-coin Parry Sugar -> P1 drops 7->4, P2 stays at 7, ONLY P1 gets charm_parry_plus
+                        CoopSyncController.SetPlayerCurrencyExact(PlayerId.PlayerOne, 7);
+                        CoopSyncController.SetPlayerCurrencyExact(PlayerId.PlayerTwo, 7);
+                        byte[] p1BuyPkt = CoopProtocol.BuildShopPurchase((byte)PlayerId.PlayerOne, (byte)ItemType.Charm, (int)Charm.charm_parry_plus, 4);
+                        Transport.InjectTestPayload(p1BuyPkt);
+                        bool p1OnlyOk = PlayerData.Data.GetCurrency(PlayerId.PlayerOne) == 4
+                            && PlayerData.Data.GetCurrency(PlayerId.PlayerTwo) == 7
+                            && PlayerData.Data.IsUnlocked(PlayerId.PlayerOne, Charm.charm_parry_plus)
+                            && !PlayerData.Data.IsUnlocked(PlayerId.PlayerTwo, Charm.charm_parry_plus);
+
+                        // Anti-inflation guard: bogus remainingCoins=99 never increases P2 above 4
+                        CoopSyncController.SetPlayerCurrencyExact(PlayerId.PlayerTwo, 4);
+                        byte[] bogusBuy = CoopProtocol.BuildShopPurchase((byte)PlayerId.PlayerTwo, (byte)ItemType.Weapon, (int)Weapon.level_weapon_spreadshot, 99);
+                        Transport.InjectTestPayload(bogusBuy);
+                        bool antiInflOk = PlayerData.Data.GetCurrency(PlayerId.PlayerTwo) <= 4;
+
+                        // 8-arg separate InventorySync (coinsP1=2, coinsP2=9, distinct items, zero cross-bleed)
+                        byte[] sepInvPkt = CoopProtocol.BuildInventorySync(
+                            new int[] { (int)Weapon.level_weapon_homing },
+                            new int[0],
+                            new int[0],
+                            new int[0],
+                            new int[0],
+                            new int[] { (int)Charm.charm_pit_saver },
+                            2,
+                            9);
+                        Transport.InjectTestPayload(sepInvPkt);
+                        bool sepInvOk = PlayerData.Data.GetCurrency(PlayerId.PlayerOne) == 2
+                            && PlayerData.Data.GetCurrency(PlayerId.PlayerTwo) == 9
+                            && PlayerData.Data.IsUnlocked(PlayerId.PlayerOne, Weapon.level_weapon_homing)
+                            && !PlayerData.Data.IsUnlocked(PlayerId.PlayerTwo, Weapon.level_weapon_homing)
+                            && PlayerData.Data.IsUnlocked(PlayerId.PlayerTwo, Charm.charm_pit_saver)
+                            && !PlayerData.Data.IsUnlocked(PlayerId.PlayerOne, Charm.charm_pit_saver);
+
+                        // SaveProgressSync preserves independent coinsP1=3, coinsP2=11
+                        byte[] spPkt = CoopProtocol.BuildSaveProgressSync((int)Levels.Veggies, true, 0, 1, 60f, false, false, false, false, false, false, 3, 11);
+                        Transport.InjectTestPayload(spPkt);
+                        bool sepSaveOk = PlayerData.Data.GetCurrency(PlayerId.PlayerOne) == 3
+                            && PlayerData.Data.GetCurrency(PlayerId.PlayerTwo) == 11;
+
+                        shopPurchaseAndIndependentWalletsOk = p2OnlyOk && p1OnlyOk && antiInflOk && sepInvOk && sepSaveOk;
+                    }
+                    finally
+                    {
+                        if (w1List != null && origW1 != null) { w1List.Clear(); foreach (object o in origW1) w1List.Add(o); }
+                        if (w2List != null && origW2 != null) { w2List.Clear(); foreach (object o in origW2) w2List.Add(o); }
+                        if (c1List != null && origC1List != null) { c1List.Clear(); foreach (object o in origC1List) c1List.Add(o); }
+                        if (c2List != null && origC2List != null) { c2List.Clear(); foreach (object o in origC2List) c2List.Add(o); }
+                        CoopSyncController.SetPlayerCurrencyExact(PlayerId.PlayerOne, saveC1);
+                        CoopSyncController.SetPlayerCurrencyExact(PlayerId.PlayerTwo, saveC2);
+                    }
+                }
+
+                // 9d. Boss Sync & Guest Lag (folke2008) Verifications
+                // (1) ProtocolVersion = 3 rejects v1.3.4/v1.3.5 (ProtocolVersion = 2)
+                bool protocolVersionRejectsV134 = false;
+                {
+                    byte[] v134Hs;
+                    using (MemoryStream hms = new MemoryStream(48))
+                    using (BinaryWriter hbw = new BinaryWriter(hms, Encoding.UTF8))
+                    {
+                        hbw.Write((byte)PacketType.Handshake);
+                        hbw.Write((uint)2); // Legacy ProtocolVersion 2
+                        hbw.Write((uint)1);
+                        hbw.Write(424242);
+                        hbw.Write((int)Weapon.level_weapon_peashot);
+                        hbw.Write(0);
+                        hbw.Write((int)Super.level_super_beam);
+                        hbw.Write(0);
+                        hbw.Write(true);
+                        hbw.Write((byte)HandshakeStage.Hello);
+                        hbw.Write("1.3.4");
+                        v134Hs = hms.ToArray();
+                    }
+                    Transport.InjectTestPayload(v134Hs);
+                    protocolVersionRejectsV134 = !string.IsNullOrEmpty(Sync.LastVersionMismatchError)
+                        && Sync.LastVersionMismatchError.IndexOf("proto 2", StringComparison.OrdinalIgnoreCase) >= 0;
+                    // Restore Host UDP & clean v1.3.6 handshake for remaining checks
+                    Transport.HostUdp(26891);
+                    Transport.InjectTestPayload(CoopProtocol.BuildHandshake(1, 424242, (int)Weapon.level_weapon_peashot, 0, (int)Super.level_super_beam, (int)Charm.charm_chalice));
+                }
+
+                // (2) GL-1: Lobber (WeaponBouncerProjectile) neutralization zeroes Damage=0f with ZERO explosion FindObjectsOfType scan & HandleWeaponAction(BasicStart) does NOT forceScan
+                bool lobberExplosionZeroDamageNoScan = false;
+                {
+                    GameObject bGo = new GameObject("TestLobberBouncerProj");
+                    bGo.SetActive(false);
+                    bGo.tag = "PlayerProjectile";
+                    bGo.AddComponent<Animator>();
+                    WeaponBouncerProjectile bProj = bGo.AddComponent<WeaponBouncerProjectile>();
+                    bProj.enabled = false;
+                    System.Reflection.FieldInfo projDmgF = typeof(AbstractProjectile).GetField("Damage", v136Flags);
+                    System.Reflection.FieldInfo projDdF = typeof(AbstractProjectile).GetField("damageDealer", v136Flags);
+                    try
+                    {
+                        bProj.PlayerId = Sync.GetRemotePlayerId();
+                        if (projDmgF != null) projDmgF.SetValue(bProj, 11.6f);
+                        if (projDdF != null) projDdF.SetValue(bProj, new DamageDealer(11.6f, 0f, false, true, false));
+                        bGo.SetActive(true);
+
+                        int scansBefore = Sync.ExplosionFindScanCount;
+                        Sync.NeutralizeRemotePuppetProjectiles(false);
+                        byte[] basicWepPkt = CoopProtocol.BuildWeaponAction((byte)Sync.GetRemotePlayerId(), WeaponActionType.BasicStart, (int)Weapon.level_weapon_bouncer, 1f, 0f);
+                        Transport.InjectTestPayload(basicWepPkt);
+                        float dmgAfter = projDmgF != null ? (float)projDmgF.GetValue(bProj) : -1f;
+                        lobberExplosionZeroDamageNoScan = Mathf.Abs(dmgAfter) < 0.001f
+                            && (Sync.ExplosionFindScanCount == scansBefore)
+                            && !Sync.LastHandleWeaponActionForcedScan;
+                    }
+                    finally
+                    {
+                        DestroyImmediate(bGo);
+                    }
+                }
+
+                // (3) GL-2: Damage channel Ch 2 uses k_EP2PSendReliable (no 200ms Steam Nagle buffering!)
+                bool damageChannelNoNagle = (CoopNetworkTransport.DamageChannelId == 2)
+                    && (CoopNetworkTransport.DamageChannelSendType == Steamworks.EP2PSend.k_EP2PSendReliable);
+
+                // (4) GL-3: EnemySync monotonic tick filtering + NO aux boss summon transform warp + reliable death flag
+                bool enemySyncMonotonicAndNoAuxTransformWarp = false;
+                {
+                    GameObject dogGo = new GameObject("TestAuxDogBalloon");
+                    dogGo.SetActive(false);
+                    dogGo.transform.position = new Vector3(100f, 50f, 0f);
+                    dogGo.AddComponent<Animator>();
+                    ClownLevelDogBalloon dog = dogGo.AddComponent<ClownLevelDogBalloon>();
+                    dog.enabled = false;
+                    DamageReceiver dogDr = dogGo.AddComponent<DamageReceiver>();
+                    dogDr.type = DamageReceiver.Type.Enemy;
+                    dogDr.enabled = true;
+                    System.Reflection.FieldInfo dogHpF = typeof(ClownLevelDogBalloon).GetField("health", v136Flags);
+                    if (dogHpF != null) dogHpF.SetValue(dog, 25f);
+                    try
+                    {
+                        dogGo.SetActive(true);
+                        Sync.HookSingleEnemyReceiver(dogDr);
+                        int dogHash = 23;
+                        string dName = typeof(ClownLevelDogBalloon).Name;
+                        unchecked { for (int k = 0; k < dName.Length; k++) dogHash = dogHash * 31 + dName[k]; }
+
+                        EnemySyncEntry[] e1 = new EnemySyncEntry[]
+                        {
+                            new EnemySyncEntry { EnemyKey = dog.GetInstanceID(), TypeHash = dogHash, PosX = 350f, PosY = 50f, Health = 25f, ScaleX = 1, StateFlags = 1 }
+                        };
+                        Transport.InjectTestPayload(CoopProtocol.BuildEnemySync(true, e1, 1, 500));
+                        uint tickAfter500 = Sync.LastRemoteEnemySyncTick;
+                        bool noWarp = Mathf.Abs(dogGo.transform.position.x - 100f) < 0.1f;
+
+                        // Stale tick 495 MUST be rejected
+                        e1[0].Health = 5f;
+                        Transport.InjectTestPayload(CoopProtocol.BuildEnemySync(true, e1, 1, 495));
+                        bool staleTickIgnored = (Sync.LastRemoteEnemySyncTick == tickAfter500)
+                            && (dogHpF == null || Mathf.Abs((float)dogHpF.GetValue(dog) - 25f) < 0.5f);
+
+                        // Newer tick 505 accepted
+                        Transport.InjectTestPayload(CoopProtocol.BuildEnemySync(true, e1, 1, 505));
+                        bool newerTickAccepted = (Sync.LastRemoteEnemySyncTick == 505);
+
+                        // Verify dead entry carries StateFlags=2 and wire header tick
+                        e1[0].StateFlags = 2;
+                        e1[0].Health = 0f;
+                        byte[] deadEnemyPkt = CoopProtocol.BuildEnemySync(true, e1, 1, 506);
+                        bool deadWireOk = deadEnemyPkt != null && deadEnemyPkt.Length >= 30
+                            && BitConverter.ToUInt32(deadEnemyPkt, 1) == 506;
+
+                        enemySyncMonotonicAndNoAuxTransformWarp = noWarp && staleTickIgnored && newerTickAccepted && deadWireOk;
+                    }
+                    finally
+                    {
+                        DestroyImmediate(dogGo);
+                        Sync.HookEnemyDamageReceivers();
+                    }
+                }
+
+                // (5) GL-4: Cached Boss Health Triggers (0 reflection invokes in ComputeClientMinAllowedBossHealth)
+                bool cachedBossHealthTriggersZeroReflect = false;
+                if (Level.Current != null)
+                {
+                    float cachedMin = Sync.ComputeClientMinAllowedBossHealth();
+                    float expectedNextTrig = Sync.GetBossNextPhaseTriggerHealth();
+                    float expectedMin = expectedNextTrig > 1f ? Mathf.Max(1f, expectedNextTrig + 0.5f) : 1f;
+                    cachedBossHealthTriggersZeroReflect = Sync.BossHealthTriggerCacheReady
+                        && Mathf.Abs(cachedMin - expectedMin) < 0.01f;
+                }
+
+                // (6) CollisionChild resolves to parent AbstractLevelEntity (e.g. ClownLevelClownHorse head)
+                bool collisionChildOwnerResolution = false;
+                {
+                    GameObject horseParentGo = new GameObject("TestClownHorseParent");
+                    horseParentGo.SetActive(false);
+                    ClownLevelClownHorse fakeHorse = horseParentGo.AddComponent<ClownLevelClownHorse>();
+                    GameObject headChildGo = new GameObject("TestClownHorseHeadChild");
+                    headChildGo.transform.SetParent(horseParentGo.transform);
+                    headChildGo.AddComponent<CollisionChild>();
+                    DamageReceiver childDr = headChildGo.AddComponent<DamageReceiver>();
+                    try
+                    {
+                        Component resolved = CoopSyncController.ResolveDamageReceiverOwner(childDr);
+                        collisionChildOwnerResolution = (resolved == fakeHorse);
+                    }
+                    finally
+                    {
+                        DestroyImmediate(horseParentGo);
+                    }
+                }
+
+                // (7) NormalizeAllStatePatternArrays covers ALL string[] fields (typeArray, dogSpawnOrder) + cyclic rotation preserves WavePinkString pink entries!
+                bool normalizePatternArraysRotationAndAllFields = false;
+                {
+                    LevelProperties.Baroness bP1 = LevelProperties.Baroness.GetMode(Level.Mode.Normal);
+                    LevelProperties.Baroness bP2 = LevelProperties.Baroness.GetMode(Level.Mode.Normal);
+                    CoopSyncController.NormalizeAllStatePatternArrays(bP1.CurrentState, bP2.CurrentState, 424242, false);
+                    string[] jellyArr = bP1.CurrentState.jellybeans.typeArray;
+                    bool jellyNormalized = jellyArr != null && jellyArr.Length > 0 && !string.IsNullOrEmpty(jellyArr[0]);
+                    if (jellyNormalized && jellyArr.Length > 1)
+                    {
+                        jellyNormalized = (jellyArr[0] == jellyArr[1]);
+                    }
+
+                    LevelProperties.Clown cP1 = LevelProperties.Clown.GetMode(Level.Mode.Normal);
+                    LevelProperties.Clown cP2 = LevelProperties.Clown.GetMode(Level.Mode.Normal);
+                    System.Reflection.FieldInfo cStatesF = typeof(LevelProperties.Clown).BaseType.GetField("states", v136Flags);
+                    Array cSt1 = cStatesF != null ? cStatesF.GetValue(cP1) as Array : null;
+                    Array cSt2 = cStatesF != null ? cStatesF.GetValue(cP2) as Array : null;
+                    bool dogOrderNormalized = false;
+                    bool wavePinkPreserved = false;
+                    if (cSt1 != null && cSt2 != null && cSt1.Length == cSt2.Length)
+                    {
+                        for (int s = 0; s < cSt1.Length; s++)
+                        {
+                            LevelProperties.Clown.State st1 = cSt1.GetValue(s) as LevelProperties.Clown.State;
+                            LevelProperties.Clown.State st2 = cSt2.GetValue(s) as LevelProperties.Clown.State;
+                            if (st1 == null || st2 == null) continue;
+                            CoopSyncController.NormalizeAllStatePatternArrays(st1, st2, 424242 + s * 997, false);
+                            if (st1.heliumClown != null && st1.heliumClown.dogSpawnOrder != null && st1.heliumClown.dogSpawnOrder.Length > 1)
+                            {
+                                dogOrderNormalized = (st1.heliumClown.dogSpawnOrder[0] == st1.heliumClown.dogSpawnOrder[1]);
+                            }
+                            if (st1.horse != null && st1.horse.WavePinkString != null && st1.horse.WavePinkString.Length > 1)
+                            {
+                                for (int w = 0; w < st1.horse.WavePinkString.Length; w++)
+                                {
+                                    if (st1.horse.WavePinkString[w] != null && st1.horse.WavePinkString[w].IndexOf('P') >= 0)
+                                    {
+                                        wavePinkPreserved = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    normalizePatternArraysRotationAndAllFields = jellyNormalized && dogOrderNormalized && wavePinkPreserved;
+                }
+
+                // (8) BuildBossPatternSync round-trip for Baroness (bossKind=1) & Clown (bossKind=2)
+                bool bossPatternSyncRoundTrip = false;
+                {
+                    byte[] bPkt = CoopProtocol.BuildBossPatternSync(
+                        (byte)BossPatternKind.Baroness,
+                        (byte)BaronessPatternSubOp.WaffleSync,
+                        5, 1, false, 0, false, 0,
+                        5, 1.25f, -2.5f, 300f, 10f, -20f);
+                    BossPatternSyncPacket bDec;
+                    bool bOk = BossPatternSyncPacket.TryDeserializeFromBytes(bPkt, bPkt.Length, out bDec)
+                        && bDec.BossKind == (byte)BossPatternKind.Baroness
+                        && bDec.SubOp == (byte)BaronessPatternSubOp.WaffleSync
+                        && bDec.Flags == 5 && bDec.ExtraByte == 1
+                        && Mathf.Abs(bDec.Float0 - 1.25f) < 0.001f
+                        && Mathf.Abs(bDec.Float4 - (-20f)) < 0.001f;
+
+                    byte[] cPkt = CoopProtocol.BuildBossPatternSync(
+                        (byte)BossPatternKind.Clown,
+                        (byte)ClownPatternSubOp.CoasterSpawn,
+                        6, 2, true, 0x15);
+                    BossPatternSyncPacket cDec;
+                    bool cOk = BossPatternSyncPacket.TryDeserializeFromBytes(cPkt, cPkt.Length, out cDec)
+                        && cDec.BossKind == (byte)BossPatternKind.Clown
+                        && cDec.SubOp == (byte)ClownPatternSubOp.CoasterSpawn
+                        && cDec.Flags == 6 && cDec.ExtraByte == 2 && cDec.Int0 == 0x15;
+
+                    bossPatternSyncRoundTrip = bOk && cOk;
+                }
+
+                // (9) ConfigureBaronessPropertiesForSync suppresses ALL Baroness states in states[] (including non-CurrentState entries)
+                bool baronessAllStatesSuppressed = false;
+                {
+                    LevelProperties.Baroness bTest = LevelProperties.Baroness.GetMode(Level.Mode.Normal);
+                    LevelProperties.Baroness bHard = LevelProperties.Baroness.GetMode(Level.Mode.Hard);
+                    System.Reflection.FieldInfo bStatesF = typeof(LevelProperties.Baroness).BaseType.GetField("states", v136Flags);
+                    if (bTest != null && bHard != null && bStatesF != null)
+                    {
+                        // Place two distinct states in bTest.states (states[0] = CurrentState, states[1] = extra non-CurrentState)
+                        LevelProperties.Baroness.State[] twoStates = new LevelProperties.Baroness.State[]
+                        {
+                            bTest.CurrentState,
+                            bHard.CurrentState
+                        };
+                        bStatesF.SetValue(bTest, twoStates);
+                        CoopSyncController.ConfigureBaronessPropertiesForSync(bTest, true);
+                        bool allOk = true;
+                        for (int s = 0; s < twoStates.Length; s++)
+                        {
+                            LevelProperties.Baroness.State bs = twoStates[s];
+                            if (bs == null) { allOk = false; break; }
+                            if (bs.jellybeans != null && bs.jellybeans.startingPoint < 999f) allOk = false;
+                            if (bs.baronessVonBonbon != null && (bs.baronessVonBonbon.finalProjectileInitialDelay < 99999f || bs.baronessVonBonbon.finalProjectileAttackDelayRange.min < 99999f)) allOk = false;
+                            if (bs.peppermint != null && bs.peppermint.peppermintSpawnDurationRange.min < 99999f) allOk = false;
+                        }
+                        baronessAllStatesSuppressed = allOk;
+                    }
+                }
+
+                bool v136FixesVerified = mapRemotePhysicsIsolated
+                    && mapSafeSpawnAvoidsWall
+                    && mapVelocityLeashClampsOutwardOnly
+                    && mapSecretPathFlagOk
+                    && mapDialoguePacketsOk
+                    && mapTetherBlockedInEvent
+                    && equipAndStartUiBlockedInDialogue
+                    && dialoguerMirrorDeferredOk
+                    && cutsceneLoadMappingsOk
+                    && inLevelSingleEndGuardOk
+                    && shopPurchaseAndIndependentWalletsOk
+                    && protocolVersionRejectsV134
+                    && lobberExplosionZeroDamageNoScan
+                    && damageChannelNoNagle
+                    && enemySyncMonotonicAndNoAuxTransformWarp
+                    && cachedBossHealthTriggersZeroReflect
+                    && collisionChildOwnerResolution
+                    && normalizePatternArraysRotationAndAllFields
+                    && bossPatternSyncRoundTrip
+                    && baronessAllStatesSuppressed;
+
+                CupheadCoopBootstrapper.Log(string.Format(
+                    "[CoopDiag] v136FixesVerified={0} (mapIso={1}, safeSpawn={2}, leash={3}, secretFlag={4}, mapDlgPkt={5}, tetherBlk={6}, uiBlk={7}, dlgDefer={8}, cutscene={9}, singleEnd={10}, shopWallets={11}, protoReject={12}, lobberNoScan={13}, noNagle={14}, enemyMonoNoWarp={15}, cachedTrig={16}, colChild={17}, normPat={18}, bossPatRt={19}, barStates={20})",
+                    v136FixesVerified,
+                    mapRemotePhysicsIsolated,
+                    mapSafeSpawnAvoidsWall,
+                    mapVelocityLeashClampsOutwardOnly,
+                    mapSecretPathFlagOk,
+                    mapDialoguePacketsOk,
+                    mapTetherBlockedInEvent,
+                    equipAndStartUiBlockedInDialogue,
+                    dialoguerMirrorDeferredOk,
+                    cutsceneLoadMappingsOk,
+                    inLevelSingleEndGuardOk,
+                    shopPurchaseAndIndependentWalletsOk,
+                    protocolVersionRejectsV134,
+                    lobberExplosionZeroDamageNoScan,
+                    damageChannelNoNagle,
+                    enemySyncMonotonicAndNoAuxTransformWarp,
+                    cachedBossHealthTriggersZeroReflect,
+                    collisionChildOwnerResolution,
+                    normalizePatternArraysRotationAndAllFields,
+                    bossPatternSyncRoundTrip,
+                    baronessAllStatesSuppressed));
+
                 return string.Format(
-                    "{{\"ok\":true,\"pauseLeaveProtected\":{0},\"loadoutSynced\":{1},\"inventorySynced\":{2},\"kdPacketValid\":{3},\"eventsValid\":{4},\"levelReadyGateVerified\":{5},\"pauseSyncVerified\":{6},\"sceneRequestVerified\":{7},\"worldSaveMirrorVerified\":{8},\"dlcAndVersionGuardVerified\":{9},\"coldLaunchInviteVerified\":{10},\"autoReconnectVerified\":{11},\"knockoutGateVerified\":{12},\"localizationVerified\":{13},\"updateCheckParserVerified\":{14},\"mapBridgeRefreshVerified\":{15},\"noDeadPlayerCloneVerified\":{16},\"remoteDamageGuardAndDeathSyncVerified\":{17},\"bossPatternRngSyncVerified\":{18},\"richPresenceVerified\":{19},\"copyLogVerified\":{20},\"npcDialogueAutoPosVerified\":{21},\"staleDeathRetryGuardVerified\":{22},\"v130PacketsVerified\":{23},\"mapTetherAndBoatmanGuardVerified\":{24},\"v132FixesVerified\":{25},\"v133FixesVerified\":{26},\"v134FixesVerified\":{27},\"v135FixesVerified\":{28}}}",
+                    "{{\"ok\":true,\"pauseLeaveProtected\":{0},\"loadoutSynced\":{1},\"inventorySynced\":{2},\"kdPacketValid\":{3},\"eventsValid\":{4},\"levelReadyGateVerified\":{5},\"pauseSyncVerified\":{6},\"sceneRequestVerified\":{7},\"worldSaveMirrorVerified\":{8},\"dlcAndVersionGuardVerified\":{9},\"coldLaunchInviteVerified\":{10},\"autoReconnectVerified\":{11},\"knockoutGateVerified\":{12},\"localizationVerified\":{13},\"updateCheckParserVerified\":{14},\"mapBridgeRefreshVerified\":{15},\"noDeadPlayerCloneVerified\":{16},\"remoteDamageGuardAndDeathSyncVerified\":{17},\"bossPatternRngSyncVerified\":{18},\"richPresenceVerified\":{19},\"copyLogVerified\":{20},\"npcDialogueAutoPosVerified\":{21},\"staleDeathRetryGuardVerified\":{22},\"v130PacketsVerified\":{23},\"mapTetherAndBoatmanGuardVerified\":{24},\"v132FixesVerified\":{25},\"v133FixesVerified\":{26},\"v134FixesVerified\":{27},\"v135FixesVerified\":{28},\"v136FixesVerified\":{29}}}",
                     pauseLeaveProtected ? "true" : "false",
                     loadoutSynced ? "true" : "false",
                     inventorySynced ? "true" : "false",
@@ -1511,7 +2164,8 @@ namespace CupheadCoop
                     v132FixesVerified ? "true" : "false",
                     v133FixesVerified ? "true" : "false",
                     v134FixesVerified ? "true" : "false",
-                    v135FixesVerified ? "true" : "false");
+                    v135FixesVerified ? "true" : "false",
+                    v136FixesVerified ? "true" : "false");
             }
             catch (Exception ex)
             {
@@ -1726,6 +2380,7 @@ namespace CupheadCoop
         {
             try
             {
+                CupheadCoopBootstrapper.FlushLog();
                 string path = Path.GetFullPath("CupheadCoop.log");
                 if (string.IsNullOrEmpty(path) || !File.Exists(path))
                 {
@@ -1734,7 +2389,17 @@ namespace CupheadCoop
                     return true;
                 }
 
-                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                System.Collections.Generic.List<string> lineList = new System.Collections.Generic.List<string>(256);
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                {
+                    string ln;
+                    while ((ln = sr.ReadLine()) != null)
+                    {
+                        lineList.Add(ln);
+                    }
+                }
+                string[] lines = lineList.ToArray();
                 int lastSessionIdx = -1;
                 for (int i = lines.Length - 1; i >= 0; i--)
                 {
@@ -1856,8 +2521,27 @@ namespace CupheadCoop
 
         private void OnGUI()
         {
+            bool remoteVerMismatch = Transport != null && Transport.IsConnected
+                && Sync != null && !string.IsNullOrEmpty(Sync.RemoteModVersion)
+                && Sync.RemoteModVersion != CoopProtocol.ModVersion;
+
             if (!_showMenu)
+            {
+                if (remoteVerMismatch)
+                {
+                    bool ptHud = IsPortugueseActive();
+                    string warn = ptHud
+                        ? ("AVISO: Versao diferente! Voce: v" + CoopProtocol.ModVersion + " | Parceiro: v" + Sync.RemoteModVersion + " (F9)")
+                        : ("WARNING: Version mismatch! You: v" + CoopProtocol.ModVersion + " | Partner: v" + Sync.RemoteModVersion + " (F9)");
+                    GUI.Box(new Rect(12, 12, 490, 28), warn);
+                }
+                else if (Time.unscaledTime < _f9HintUntilTime)
+                {
+                    bool ptHint = IsPortugueseActive();
+                    GUI.Box(new Rect(12, 12, 240, 24), ptHint ? "Pressione F9 para o menu Co-op" : "Press F9 for Co-op menu");
+                }
                 return;
+            }
 
             bool pt = IsPortugueseActive();
             string title = pt
@@ -1871,7 +2555,8 @@ namespace CupheadCoop
                 + (_updateAvailable ? 48 : 0)
                 + (dlcLockedInSession ? 38 : 0)
                 + (hasDlcWarn ? 38 : 0)
-                + (hasVerErr ? 42 : 0);
+                + (hasVerErr ? 42 : 0)
+                + (remoteVerMismatch ? 40 : 0);
             int maxScreenBoxHeight = Mathf.Max(260, Screen.height - 24);
             bool needsScroll = contentHeight > maxScreenBoxHeight;
             int boxHeight = needsScroll ? maxScreenBoxHeight : contentHeight;
@@ -1968,6 +2653,13 @@ namespace CupheadCoop
             if (!string.IsNullOrEmpty(Sync.LastVersionMismatchError))
             {
                 GUILayout.Label(Sync.LastVersionMismatchError);
+            }
+            if (remoteVerMismatch)
+            {
+                string mismatchBanner = pt
+                    ? ("<color=#FF6B6B><b>[!]</b></color> Versao diferente! Voce: v" + CoopProtocol.ModVersion + " | Parceiro: v" + Sync.RemoteModVersion)
+                    : ("<color=#FF6B6B><b>[!]</b></color> Version mismatch! You: v" + CoopProtocol.ModVersion + " | Partner: v" + Sync.RemoteModVersion);
+                GUILayout.Label(mismatchBanner, richLabelStyle);
             }
 
             GUILayout.Space(4);
@@ -2160,6 +2852,7 @@ namespace CupheadCoop
                 {
                     Transport.Disconnect();
                 }
+                CupheadCoopBootstrapper.CloseLogWriter();
             }
             catch { }
         }

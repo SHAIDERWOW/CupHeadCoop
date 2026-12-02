@@ -35,9 +35,17 @@ namespace CupheadCoop
     {
         private static bool _sceneHooked;
         private static string _logPath = "CupheadCoop.log";
+        private static readonly object _logLock = new object();
+        private static StreamWriter _logWriter;
+        private static string _lastLogMessage = string.Empty;
+        private static int _lastLogRepeatCount;
+        private static int _lastLogMessageTick;
+        private static int _lastLogFlushTick;
         private static string _lastUnityErrorMsg = string.Empty;
         private static int _unityErrorsLoggedInCurrentScene;
         private const int MaxUnityErrorsPerScene = 40;
+        private const int LogDedupWindowMs = 2000;
+        private const int LogFlushIntervalMs = 500;
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         public static void InitializeEarly()
@@ -49,6 +57,7 @@ namespace CupheadCoop
 
                 AppDomain.CurrentDomain.AssemblyLoad += OnAssemblyLoad;
                 AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
+                AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
 
                 foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
                 {
@@ -65,11 +74,17 @@ namespace CupheadCoop
             }
         }
 
+        private static void OnProcessExit(object sender, EventArgs args)
+        {
+            CloseLogWriter();
+        }
+
         private static void OnUnhandledException(object sender, UnhandledExceptionEventArgs args)
         {
             try
             {
                 Log("[UNHANDLED EXCEPTION] " + (args != null && args.ExceptionObject != null ? args.ExceptionObject.ToString() : "Unknown"));
+                FlushLog();
             }
             catch { }
         }
@@ -169,18 +184,133 @@ namespace CupheadCoop
             }
         }
 
+        private static void EnsureLogWriterOpenLocked()
+        {
+            if (_logWriter != null)
+                return;
+            FileStream fs = new FileStream(_logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+            _logWriter = new StreamWriter(fs, new System.Text.UTF8Encoding(false), 4096);
+            _logWriter.AutoFlush = false;
+            _lastLogFlushTick = Environment.TickCount;
+        }
+
+        private static bool IsHighPriorityLogMessage(string message)
+        {
+            if (string.IsNullOrEmpty(message))
+                return false;
+            return message.IndexOf("[CoopDiag]", StringComparison.Ordinal) >= 0
+                || message.IndexOf("[UNITY ", StringComparison.Ordinal) >= 0
+                || message.IndexOf("[UNHANDLED", StringComparison.Ordinal) >= 0
+                || message.IndexOf("InitializeEarly", StringComparison.Ordinal) >= 0
+                || message.IndexOf("OnSceneLoaded:", StringComparison.Ordinal) >= 0
+                || message.IndexOf("Handshake", StringComparison.Ordinal) >= 0;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static void FlushLog()
+        {
+            lock (_logLock)
+            {
+                try
+                {
+                    if (_logWriter != null)
+                    {
+                        if (_lastLogRepeatCount > 0)
+                        {
+                            _logWriter.WriteLine(string.Format("[{0:yyyy-MM-dd HH:mm:ss.fff}] [CupheadCoopV{1}] (previous message repeated {2}x)",
+                                DateTime.Now, CoopProtocol.ModVersion, _lastLogRepeatCount));
+                            _lastLogRepeatCount = 0;
+                        }
+                        _logWriter.Flush();
+                        _lastLogFlushTick = Environment.TickCount;
+                    }
+                }
+                catch { }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static void CloseLogWriter()
+        {
+            lock (_logLock)
+            {
+                try
+                {
+                    if (_logWriter != null)
+                    {
+                        if (_lastLogRepeatCount > 0)
+                        {
+                            _logWriter.WriteLine(string.Format("[{0:yyyy-MM-dd HH:mm:ss.fff}] [CupheadCoopV{1}] (previous message repeated {2}x)",
+                                DateTime.Now, CoopProtocol.ModVersion, _lastLogRepeatCount));
+                            _lastLogRepeatCount = 0;
+                        }
+                        _logWriter.Flush();
+                        _logWriter.Close();
+                        _logWriter = null;
+                    }
+                }
+                catch
+                {
+                    _logWriter = null;
+                }
+            }
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         public static void Log(string message)
         {
-            try
+            lock (_logLock)
             {
-                string line = string.Format("[{0:yyyy-MM-dd HH:mm:ss.fff}] [CupheadCoopV{1}] {2}{3}",
-                    DateTime.Now, CoopProtocol.ModVersion, message, Environment.NewLine);
-                File.AppendAllText(_logPath, line);
-            }
-            catch
-            {
-                // Ignore early I/O errors
+                try
+                {
+                    string safeMsg = message ?? string.Empty;
+                    int nowTick = Environment.TickCount;
+                    bool highPriority = IsHighPriorityLogMessage(safeMsg);
+
+                    if (!highPriority && safeMsg == _lastLogMessage && (nowTick - _lastLogMessageTick) < LogDedupWindowMs)
+                    {
+                        _lastLogRepeatCount++;
+                        return;
+                    }
+
+                    EnsureLogWriterOpenLocked();
+
+                    if (_lastLogRepeatCount > 0)
+                    {
+                        _logWriter.WriteLine(string.Format("[{0:yyyy-MM-dd HH:mm:ss.fff}] [CupheadCoopV{1}] (previous message repeated {2}x)",
+                            DateTime.Now, CoopProtocol.ModVersion, _lastLogRepeatCount));
+                        _lastLogRepeatCount = 0;
+                    }
+
+                    _lastLogMessage = safeMsg;
+                    _lastLogMessageTick = nowTick;
+
+                    _logWriter.Write(string.Format("[{0:yyyy-MM-dd HH:mm:ss.fff}] [CupheadCoopV{1}] {2}{3}",
+                        DateTime.Now, CoopProtocol.ModVersion, safeMsg, Environment.NewLine));
+
+                    bool isErrOrWarn = safeMsg.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0
+                        || safeMsg.IndexOf("exception", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (highPriority || isErrOrWarn || (nowTick - _lastLogFlushTick) >= LogFlushIntervalMs)
+                    {
+                        _logWriter.Flush();
+                        _lastLogFlushTick = nowTick;
+                    }
+                }
+                catch
+                {
+                    try
+                    {
+                        if (_logWriter != null)
+                        {
+                            _logWriter.Close();
+                            _logWriter = null;
+                        }
+                    }
+                    catch
+                    {
+                        _logWriter = null;
+                    }
+                }
             }
         }
     }
