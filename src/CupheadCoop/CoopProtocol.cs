@@ -373,7 +373,7 @@ namespace CupheadCoop
     public static class CoopProtocol
     {
         public const uint ProtocolVersion = 3;
-        public const string ModVersion = "1.3.6";
+        public const string ModVersion = "1.3.7";
         public const byte LevelReadyGoFlag = 0x80;
 
         public static byte[] BuildHandshake(

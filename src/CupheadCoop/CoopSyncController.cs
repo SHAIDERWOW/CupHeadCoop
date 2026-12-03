@@ -394,10 +394,16 @@ namespace CupheadCoop
         private static FieldInfo _playerSlotsField;
         private static FieldInfo _slotJoinStateField;
         private static FieldInfo _slotCtrlStateField;
+        private static FieldInfo _slotCtrlIdField;
+        private static FieldInfo _slotShouldAssignField;
         private static FieldInfo _slotCanJoinField;
         private static FieldInfo _slotPromptField;
         private static object _boxedSlotJoined;
+        private static object _boxedSlotNoController;
         private static object _boxedSlotController;
+        private static readonly object BoxedMinusOne = -1;
+        private static FieldInfo _mapEquipMenuOpenBf;
+        private string _lastLoggedLocalInputDevice = string.Empty;
         private static FieldInfo _playerInputActionsBf;
         private static FieldInfo _playerManagerCurrentIdField;
         private static FieldInfo _statsHardInvincField;
@@ -717,14 +723,21 @@ namespace CupheadCoop
                     {
                         _slotJoinStateField = slotType.GetField("joinState", AllFlags);
                         _slotCtrlStateField = slotType.GetField("controllerState", AllFlags);
+                        _slotCtrlIdField = slotType.GetField("controllerId", AllFlags);
+                        _slotShouldAssignField = slotType.GetField("shouldAssignController", AllFlags);
                         _slotCanJoinField = slotType.GetField("canJoin", AllFlags);
                         _slotPromptField = slotType.GetField("promptBeforeJoin", AllFlags);
                         if (_slotJoinStateField != null)
                             _boxedSlotJoined = Enum.ToObject(_slotJoinStateField.FieldType, 3);
                         if (_slotCtrlStateField != null)
+                        {
+                            _boxedSlotNoController = Enum.ToObject(_slotCtrlStateField.FieldType, 0);
                             _boxedSlotController = Enum.ToObject(_slotCtrlStateField.FieldType, 1);
+                        }
                     }
                 }
+
+                _mapEquipMenuOpenBf = typeof(MapPlayerController).GetField("<EquipMenuOpen>k__BackingField", AllFlags);
 
                 _playerInputActionsBf = typeof(PlayerInput).GetField("<actions>k__BackingField", AllFlags);
                 _playerManagerCurrentIdField = typeof(PlayerManager).GetField("currentId", AllFlags);
@@ -1030,6 +1043,7 @@ namespace CupheadCoop
             ForceMultiplayerPlayerTwoJoined();
             MirrorAndSyncPlayerInventories(true);
             ConfigureLocalAndRemoteInputs();
+            LogCurrentInputStateDiagnostic("OnPeerConnected");
 
             if (_transport.Role == CoopRole.Host)
             {
@@ -1367,6 +1381,7 @@ namespace CupheadCoop
             ForceMultiplayerPlayerTwoJoined();
             MirrorAndSyncPlayerInventories(false);
             ConfigureLocalAndRemoteInputs();
+            LogCurrentInputStateDiagnostic(sceneName);
             SendLocalLoadout(true);
 
             if (Map.Current != null)
@@ -5834,13 +5849,42 @@ namespace CupheadCoop
                 PlayerManager.Multiplayer = true;
 
                 // Prevent "Remove Player 2" in Pause Menu (which sets slot 1 joinState = Leaving = 4)
-                // and keep PlayerTwo slot marked as Joined (3) + UsingController (1) with canJoin = false
-                // so PlayerManager.Update() never triggers a duplicate "PLAYER TWO JOINED" spawn on button press.
+                // and keep PlayerTwo slot marked as Joined (3) + NoController (0) with controllerId = -1,
+                // canJoin = false, and shouldAssignController = false so it never collides with real joystick id 0
+                // in OnControllerDisconnected or triggers duplicate "PLAYER TWO JOINED" spawns.
                 if (_playerSlotsField != null)
                 {
                     Array slots = _playerSlotsField.GetValue(null) as Array;
                     if (slots != null && slots.Length > 1)
                     {
+                        if (!InterruptingPrompt.IsInterrupting())
+                        {
+                            object slot0 = slots.GetValue(0);
+                            if (slot0 != null)
+                            {
+                                if (_slotCanJoinField != null)
+                                    _slotCanJoinField.SetValue(slot0, BoxedFalse);
+                                if (_slotJoinStateField != null && _boxedSlotJoined != null)
+                                    _slotJoinStateField.SetValue(slot0, _boxedSlotJoined); // Joined = 3
+
+                                int p0JoyId = -1;
+                                if (ReInput.isReady)
+                                {
+                                    Player p0 = ReInput.players.GetPlayer(0);
+                                    if (p0 != null && p0.controllers != null && p0.controllers.joystickCount > 0)
+                                    {
+                                        IList<Joystick> p0Joys = p0.controllers.Joysticks;
+                                        if (p0Joys != null && p0Joys.Count > 0 && p0Joys[0] != null)
+                                            p0JoyId = p0Joys[0].id;
+                                    }
+                                }
+                                if (_slotCtrlStateField != null)
+                                    _slotCtrlStateField.SetValue(slot0, p0JoyId >= 0 ? _boxedSlotController : _boxedSlotNoController);
+                                if (_slotCtrlIdField != null)
+                                    _slotCtrlIdField.SetValue(slot0, p0JoyId >= 0 ? (object)p0JoyId : BoxedMinusOne);
+                            }
+                        }
+
                         object slot1 = slots.GetValue(1);
                         if (slot1 != null)
                         {
@@ -5850,8 +5894,12 @@ namespace CupheadCoop
                                 _slotPromptField.SetValue(slot1, BoxedFalse);
                             if (_slotJoinStateField != null && _boxedSlotJoined != null)
                                 _slotJoinStateField.SetValue(slot1, _boxedSlotJoined); // Joined = 3
-                            if (_slotCtrlStateField != null && _boxedSlotController != null)
-                                _slotCtrlStateField.SetValue(slot1, _boxedSlotController); // UsingController = 1
+                            if (_slotCtrlStateField != null && _boxedSlotNoController != null)
+                                _slotCtrlStateField.SetValue(slot1, _boxedSlotNoController); // NoController = 0
+                            if (_slotCtrlIdField != null)
+                                _slotCtrlIdField.SetValue(slot1, BoxedMinusOne);
+                            if (_slotShouldAssignField != null)
+                                _slotShouldAssignField.SetValue(slot1, BoxedFalse);
                         }
                     }
                 }
@@ -5866,6 +5914,10 @@ namespace CupheadCoop
                     {
                         mapJoin.Invoke(Map.Current, new object[] { PlayerId.PlayerTwo });
                         spawnedAny = true;
+                        if (Map.Current.CurrentState == Map.State.Ready && Map.Current.players[1] != null)
+                        {
+                            try { Map.Current.players[1].Enable(); } catch { }
+                        }
                     }
                 }
 
@@ -5965,12 +6017,231 @@ namespace CupheadCoop
         /// MapConfirmStartUI / MapBasicStartUI), Equip Menu, and Porkrind's Shop so each player controls
         /// their own character/card/drawer with 0ms local latency.
         /// </summary>
+        private static string FormatActiveInputDevice(Player rewiredPlayer)
+        {
+            if (rewiredPlayer == null || rewiredPlayer.controllers == null)
+                return "None";
+            Controller last = rewiredPlayer.controllers.GetLastActiveController();
+            if (last == null)
+            {
+                if (rewiredPlayer.controllers.joystickCount > 0)
+                {
+                    IList<Joystick> joys = rewiredPlayer.controllers.Joysticks;
+                    if (joys != null && joys.Count > 0 && joys[0] != null)
+                        return "Joystick '" + joys[0].name + "' (id=" + joys[0].id + ")";
+                }
+                return rewiredPlayer.controllers.hasKeyboard ? "Keyboard" : "None";
+            }
+            if (last.type == ControllerType.Joystick)
+                return "Joystick '" + last.name + "' (id=" + last.id + ")";
+            if (last.type == ControllerType.Keyboard)
+                return "Keyboard";
+            if (last.type == ControllerType.Mouse)
+                return "Mouse";
+            return last.type.ToString();
+        }
+
+        private void TrackAndLogLocalInputDeviceSwitch(Player localRewiredPlayer)
+        {
+            if (localRewiredPlayer == null || localRewiredPlayer.controllers == null)
+                return;
+            Controller last = localRewiredPlayer.controllers.GetLastActiveController();
+            if (last == null || (last.type != ControllerType.Keyboard && last.type != ControllerType.Joystick))
+                return;
+
+            string currentDev = last.type == ControllerType.Joystick
+                ? ("Joystick '" + last.name + "' (id=" + last.id + ")")
+                : "Keyboard";
+
+            if (string.IsNullOrEmpty(_lastLoggedLocalInputDevice))
+            {
+                _lastLoggedLocalInputDevice = currentDev;
+                CupheadCoopBootstrapper.Log(string.Format(
+                    "[CoopDiag] LocalInputDevice active: {0} (role={1}, localId={2}, p0Joys={3})",
+                    currentDev, _transport.Role, GetLocalPlayerId(), localRewiredPlayer.controllers.joystickCount));
+            }
+            else if (_lastLoggedLocalInputDevice != currentDev)
+            {
+                string prevDev = _lastLoggedLocalInputDevice;
+                _lastLoggedLocalInputDevice = currentDev;
+                CupheadCoopBootstrapper.Log(string.Format(
+                    "[CoopDiag] LocalInputDevice switched: {0} -> {1} (role={2}, localId={3}, p0Joys={4})",
+                    prevDev, currentDev, _transport.Role, GetLocalPlayerId(), localRewiredPlayer.controllers.joystickCount));
+            }
+        }
+
+        public void EnsureLocalRewiredControllersBound()
+        {
+            try
+            {
+                if (!ReInput.isReady)
+                    return;
+
+                // Never interfere while the user is actively inside Cuphead's Options -> Controls remapper
+                if (Cuphead.Current != null && Cuphead.Current.controlMapper != null && Cuphead.Current.controlMapper.isOpen)
+                    return;
+
+                Player localRewiredPlayer = ReInput.players.GetPlayer(0);
+                Player unassignedRewiredPlayer = ReInput.players.GetPlayer(1);
+                if (localRewiredPlayer == null || localRewiredPlayer.controllers == null)
+                    return;
+
+                if (!localRewiredPlayer.controllers.hasKeyboard)
+                {
+                    localRewiredPlayer.controllers.hasKeyboard = true;
+                    localRewiredPlayer.controllers.maps.SetAllMapsEnabled(true, ControllerType.Keyboard, 0);
+                    CupheadCoopBootstrapper.Log("[CoopDiag] Auto-routed Keyboard -> local Rewired Player 0 (role=" + _transport.Role + ")");
+                }
+
+                if (unassignedRewiredPlayer != null && unassignedRewiredPlayer.controllers != null)
+                {
+                    if (unassignedRewiredPlayer.controllers.hasKeyboard)
+                        unassignedRewiredPlayer.controllers.hasKeyboard = false;
+                }
+
+                IList<Joystick> allJoys = ReInput.controllers.Joysticks;
+                if (allJoys != null)
+                {
+                    for (int i = 0; i < allJoys.Count; i++)
+                    {
+                        Joystick joy = allJoys[i];
+                        if (joy == null || !joy.isConnected)
+                            continue;
+
+                        if (!localRewiredPlayer.controllers.ContainsController(ControllerType.Joystick, joy.id))
+                        {
+                            localRewiredPlayer.controllers.AddController(joy, true);
+
+                            // If still not contained (e.g. max 1 joystick per player occupied by an idle virtual HID)
+                            // and this joystick shows live user input, swap it in cleanly (fixed-timestep safe).
+                            if (!localRewiredPlayer.controllers.ContainsController(ControllerType.Joystick, joy.id))
+                            {
+                                bool hasActiveInput = joy.GetAnyButton() || joy.GetAnyButtonDown()
+                                    || (joy.axisCount >= 2 && (Mathf.Abs(joy.GetAxis(0)) > 0.5f || Mathf.Abs(joy.GetAxis(1)) > 0.5f));
+                                if (hasActiveInput)
+                                {
+                                    localRewiredPlayer.controllers.ClearControllersOfType(ControllerType.Joystick);
+                                    localRewiredPlayer.controllers.AddController(joy, true);
+                                }
+                            }
+
+                            if (localRewiredPlayer.controllers.ContainsController(ControllerType.Joystick, joy.id))
+                            {
+                                if (ReInput.userDataStore != null)
+                                    ReInput.userDataStore.LoadControllerData(localRewiredPlayer.id, ControllerType.Joystick, joy.id);
+                                localRewiredPlayer.controllers.maps.SetAllMapsEnabled(true, ControllerType.Joystick, joy.id);
+                                CupheadCoopBootstrapper.Log(string.Format(
+                                    "[CoopDiag] Auto-routed Joystick '{0}' (id={1}) -> local Rewired Player 0 (role={2})",
+                                    joy.name, joy.id, _transport.Role));
+                            }
+                        }
+                    }
+                }
+
+                if (unassignedRewiredPlayer != null && unassignedRewiredPlayer.controllers != null && unassignedRewiredPlayer.controllers.joystickCount > 0)
+                {
+                    unassignedRewiredPlayer.controllers.ClearControllersOfType(ControllerType.Joystick);
+                }
+
+                TrackAndLogLocalInputDeviceSwitch(localRewiredPlayer);
+            }
+            catch { }
+        }
+
+        public void LogCurrentInputStateDiagnostic(string sceneContext)
+        {
+            try
+            {
+                EnsureFastReflectionHandles();
+                int p0Joys = 0;
+                int p1Joys = 0;
+                int totalJoys = 0;
+                bool p0HasKb = false;
+                bool p1HasKb = false;
+                string activeDev = "NotReady";
+
+                if (ReInput.isReady)
+                {
+                    Player p0 = ReInput.players.GetPlayer(0);
+                    Player p1 = ReInput.players.GetPlayer(1);
+                    if (p0 != null && p0.controllers != null)
+                    {
+                        p0Joys = p0.controllers.joystickCount;
+                        p0HasKb = p0.controllers.hasKeyboard;
+                        activeDev = FormatActiveInputDevice(p0);
+                    }
+                    if (p1 != null && p1.controllers != null)
+                    {
+                        p1Joys = p1.controllers.joystickCount;
+                        p1HasKb = p1.controllers.hasKeyboard;
+                    }
+                    if (ReInput.controllers != null && ReInput.controllers.Joysticks != null)
+                        totalJoys = ReInput.controllers.Joysticks.Count;
+                }
+
+                string slot0Str = "none";
+                string slot1Str = "none";
+                if (_playerSlotsField != null)
+                {
+                    Array slots = _playerSlotsField.GetValue(null) as Array;
+                    if (slots != null && slots.Length > 1)
+                    {
+                        object s0 = slots.GetValue(0);
+                        object s1 = slots.GetValue(1);
+                        if (s0 != null)
+                        {
+                            slot0Str = string.Format("{0}/{1}/id={2}",
+                                _slotJoinStateField != null ? _slotJoinStateField.GetValue(s0) : (object)"?",
+                                _slotCtrlStateField != null ? _slotCtrlStateField.GetValue(s0) : (object)"?",
+                                _slotCtrlIdField != null ? _slotCtrlIdField.GetValue(s0) : (object)"?");
+                        }
+                        if (s1 != null)
+                        {
+                            slot1Str = string.Format("{0}/{1}/id={2}",
+                                _slotJoinStateField != null ? _slotJoinStateField.GetValue(s1) : (object)"?",
+                                _slotCtrlStateField != null ? _slotCtrlStateField.GetValue(s1) : (object)"?",
+                                _slotCtrlIdField != null ? _slotCtrlIdField.GetValue(s1) : (object)"?");
+                        }
+                    }
+                }
+
+                string mapLocalState = "N/A";
+                if (Map.Current != null && Map.Current.players != null && Map.Current.players.Length > 1)
+                {
+                    MapPlayerController ml = Map.Current.players[(int)GetLocalPlayerId()];
+                    if (ml != null)
+                        mapLocalState = ml.state.ToString() + (ml.EquipMenuOpen ? "(EquipOpen)" : "");
+                }
+
+                CupheadCoopBootstrapper.Log(string.Format(
+                    "[CoopDiag] InputState ({0}): role={1}, localId={2}, p0Joys={3}, p1Joys={4}, totalJoys={5}, p0HasKb={6}, p1HasKb={7}, activeDevice={8}, slot0={9}, slot1={10}, mapLocalState={11}",
+                    sceneContext ?? "unknown",
+                    _transport.Role,
+                    GetLocalPlayerId(),
+                    p0Joys,
+                    p1Joys,
+                    totalJoys,
+                    p0HasKb,
+                    p1HasKb,
+                    activeDev,
+                    slot0Str,
+                    slot1Str,
+                    mapLocalState));
+            }
+            catch { }
+        }
+
         public void ConfigureLocalAndRemoteInputs()
         {
             try
             {
                 if (!ReInput.isReady)
                     return;
+
+                if (_transport.IsConnected)
+                {
+                    EnsureLocalRewiredControllersBound();
+                }
 
                 Player localRewiredPlayer = ReInput.players.GetPlayer(0);
                 Player unassignedRewiredPlayer = ReInput.players.GetPlayer(1);
@@ -6075,6 +6346,12 @@ namespace CupheadCoop
                             mapLocal.motor.enabled = true;
                         if (mapLocal.animationController != null && !mapLocal.animationController.enabled)
                             mapLocal.animationController.enabled = true;
+                        if (mapLocal.EquipMenuOpen && (AbstractEquipUI.Current == null || AbstractEquipUI.Current.CurrentState == AbstractEquipUI.ActiveState.Inactive))
+                        {
+                            EnsureFastReflectionHandles();
+                            if (_mapEquipMenuOpenBf != null)
+                                _mapEquipMenuOpenBf.SetValue(mapLocal, BoxedFalse);
+                        }
 
                         Rigidbody2D localRb = mapLocal.GetComponent<Rigidbody2D>();
                         if (localRb != null)
@@ -12691,6 +12968,13 @@ namespace CupheadCoop
                                 {
                                     mapRemote.animator.SetTrigger("OnJumpComplete");
                                 }
+                            }
+
+                            if ((pkt.Flags & PlayerStateFlags.MapStationary) == 0
+                                && mapRemote.state == MapPlayerController.State.Stationary
+                                && Map.Current.CurrentState == Map.State.Ready)
+                            {
+                                try { mapRemote.Enable(); } catch { }
                             }
 
                             bool isStationary = (pkt.Flags & PlayerStateFlags.MapStationary) != 0

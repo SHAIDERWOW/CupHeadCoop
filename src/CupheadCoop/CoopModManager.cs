@@ -2134,8 +2134,177 @@ namespace CupheadCoop
                     bossPatternSyncRoundTrip,
                     baronessAllStatesSuppressed));
 
+                // =========================================================================
+                // NEW v1.3.7 VERIFICATION (Alqassmi31 Client P2 Input Routing & Rewired Auto-Reclaim)
+                // =========================================================================
+                bool clientLevelInputRoutingOk = false;
+                bool playerSlotsIntegrityOk = false;
+                bool rewiredAutoReclaimOk = false;
+                bool clientMapEquipSelfHealOk = false;
+                {
+                    System.Reflection.FieldInfo actionsBf = typeof(PlayerInput).GetField("<actions>k__BackingField", v136Flags);
+                    System.Reflection.FieldInfo allowWepF = typeof(LevelPlayerWeaponManager).GetField("allowInput", v136Flags);
+                    System.Reflection.FieldInfo slotsF = typeof(PlayerManager).GetField("playerSlots", v136Flags);
+
+                    // 1. Switch temporarily to Client role, verify P2 gets Rewired Player(0) + motor/weapon enabled, and P1 gets Player(1) + disabled
+                    try
+                    {
+                        Transport.JoinUdp("127.0.0.1", 26891);
+                        Transport.InjectTestPayload(CoopProtocol.BuildHandshake(
+                            1, 424242, (int)Weapon.level_weapon_peashot, 0, (int)Super.level_super_beam, 0, true, HandshakeStage.Welcome, CoopProtocol.ModVersion));
+                        Sync.ForceMultiplayerPlayerTwoJoined(false);
+                        Sync.ConfigureLocalAndRemoteInputs();
+
+                        Rewired.Player rwP0 = Rewired.ReInput.isReady ? Rewired.ReInput.players.GetPlayer(0) : null;
+                        Rewired.Player rwP1 = Rewired.ReInput.isReady ? Rewired.ReInput.players.GetPlayer(1) : null;
+                        LevelPlayerController cP1 = PlayerManager.GetPlayer(PlayerId.PlayerOne) as LevelPlayerController;
+                        LevelPlayerController cP2 = PlayerManager.GetPlayer(PlayerId.PlayerTwo) as LevelPlayerController;
+                        if (rwP0 != null && rwP1 != null && cP1 != null && cP2 != null && actionsBf != null)
+                        {
+                            object p2Act = actionsBf.GetValue(cP2.input);
+                            object p1Act = actionsBf.GetValue(cP1.input);
+                            bool p2WepOk = cP2.weaponManager == null || allowWepF == null || (bool)allowWepF.GetValue(cP2.weaponManager);
+                            clientLevelInputRoutingOk = (Sync.GetLocalPlayerId() == PlayerId.PlayerTwo)
+                                && (p2Act == rwP0)
+                                && (p1Act == rwP1)
+                                && (cP2.motor != null && cP2.motor.enabled)
+                                && (cP1.motor != null && !cP1.motor.enabled)
+                                && p2WepOk;
+                        }
+
+                        // 2. PlayerManager.playerSlots integrity (slot1 NoController / id=-1 / canJoin=false / shouldAssign=false; slot0 Joined / canJoin=false)
+                        if (slotsF != null)
+                        {
+                            Array slots = slotsF.GetValue(null) as Array;
+                            if (slots != null && slots.Length > 1)
+                            {
+                                object s0 = slots.GetValue(0);
+                                object s1 = slots.GetValue(1);
+                                Type st = s0 != null ? s0.GetType() : null;
+                                if (s0 != null && s1 != null && st != null)
+                                {
+                                    int s0Join = Convert.ToInt32(st.GetField("joinState", v136Flags).GetValue(s0));
+                                    bool s0CanJoin = (bool)st.GetField("canJoin", v136Flags).GetValue(s0);
+                                    int s1Join = Convert.ToInt32(st.GetField("joinState", v136Flags).GetValue(s1));
+                                    int s1Ctrl = Convert.ToInt32(st.GetField("controllerState", v136Flags).GetValue(s1));
+                                    int s1CtrlId = (int)st.GetField("controllerId", v136Flags).GetValue(s1);
+                                    bool s1CanJoin = (bool)st.GetField("canJoin", v136Flags).GetValue(s1);
+                                    bool s1ShouldAssign = (bool)st.GetField("shouldAssignController", v136Flags).GetValue(s1);
+                                    playerSlotsIntegrityOk = (s0Join == 3 && !s0CanJoin)
+                                        && (s1Join == 3 && s1Ctrl == 0 && s1CtrlId == -1 && !s1CanJoin && !s1ShouldAssign);
+                                }
+                            }
+                        }
+
+                        // 3. Rewired keyboard & joystick auto-reclaim to Player(0)
+                        if (Rewired.ReInput.isReady && rwP0 != null && rwP1 != null)
+                        {
+                            rwP0.controllers.hasKeyboard = false;
+                            rwP1.controllers.hasKeyboard = true;
+                            Rewired.Joystick anyJoy = null;
+                            if (Rewired.ReInput.controllers != null && Rewired.ReInput.controllers.Joysticks != null && Rewired.ReInput.controllers.Joysticks.Count > 0)
+                            {
+                                anyJoy = Rewired.ReInput.controllers.Joysticks[0];
+                                if (anyJoy != null && anyJoy.isConnected)
+                                {
+                                    rwP1.controllers.AddController(anyJoy, true);
+                                }
+                            }
+                            Sync.EnsureLocalRewiredControllersBound();
+                            bool joyReclaimedOk = (anyJoy == null || !anyJoy.isConnected)
+                                || (rwP0.controllers.ContainsController(Rewired.ControllerType.Joystick, anyJoy.id) && rwP1.controllers.joystickCount == 0);
+                            rewiredAutoReclaimOk = rwP0.controllers.hasKeyboard
+                                && !rwP1.controllers.hasKeyboard
+                                && rwP1.controllers.joystickCount == 0
+                                && joyReclaimedOk;
+                        }
+
+                        // 4. Client Map physics, leash & stale EquipMenuOpen self-heal
+                        GameObject cmRoot = new GameObject("TestClientMapRoot");
+                        cmRoot.SetActive(false);
+                        Map cmMap = cmRoot.AddComponent<Map>();
+                        GameObject cmP1Go = new GameObject("TestClientMapP1");
+                        cmP1Go.SetActive(false);
+                        Rigidbody2D cmP1Rb = cmP1Go.AddComponent<Rigidbody2D>();
+                        CircleCollider2D cmP1Col = cmP1Go.AddComponent<CircleCollider2D>();
+                        MapPlayerController cmP1 = cmP1Go.AddComponent<MapPlayerController>();
+                        PlayerInput cmP1In = cmP1Go.AddComponent<PlayerInput>();
+                        typeof(MapPlayerController).GetField("<input>k__BackingField", v136Flags).SetValue(cmP1, cmP1In);
+                        typeof(MapPlayerController).GetField("<state>k__BackingField", v136Flags).SetValue(cmP1, MapPlayerController.State.Walking);
+                        cmP1Go.transform.position = Vector3.zero;
+
+                        GameObject cmP2Go = new GameObject("TestClientMapP2");
+                        cmP2Go.SetActive(false);
+                        Rigidbody2D cmP2Rb = cmP2Go.AddComponent<Rigidbody2D>();
+                        CircleCollider2D cmP2Col = cmP2Go.AddComponent<CircleCollider2D>();
+                        MapPlayerController cmP2 = cmP2Go.AddComponent<MapPlayerController>();
+                        PlayerInput cmP2In = cmP2Go.AddComponent<PlayerInput>();
+                        MapPlayerMotor cmP2Motor = cmP2Go.AddComponent<MapPlayerMotor>();
+                        typeof(MapPlayerController).GetField("<input>k__BackingField", v136Flags).SetValue(cmP2, cmP2In);
+                        typeof(MapPlayerController).GetField("<motor>k__BackingField", v136Flags).SetValue(cmP2, cmP2Motor);
+                        typeof(MapPlayerController).GetField("<state>k__BackingField", v136Flags).SetValue(cmP2, MapPlayerController.State.Walking);
+                        typeof(MapPlayerController).GetField("<EquipMenuOpen>k__BackingField", v136Flags).SetValue(cmP2, true);
+                        cmP2Go.transform.position = new Vector3(1.5f, 0f, 0f);
+                        cmP2Rb.velocity = new Vector2(2.5f, 0f);
+
+                        typeof(Map).GetField("<players>k__BackingField", v136Flags).SetValue(cmMap, new MapPlayerController[] { cmP1, cmP2 });
+                        typeof(Map).GetField("<CurrentState>k__BackingField", v136Flags).SetValue(cmMap, Map.State.Ready);
+                        System.Reflection.FieldInfo mapCurF2 = typeof(Map).GetField("<Current>k__BackingField", v136Flags);
+                        Map prevMap2 = Map.Current;
+                        try
+                        {
+                            if (mapCurF2 != null) mapCurF2.SetValue(null, cmMap);
+                            Sync.ConfigureLocalAndRemoteInputs();
+                            Sync.ApplyMapMotorVelocityLeash();
+                            object cmP2Act = actionsBf != null ? actionsBf.GetValue(cmP2In) : null;
+                            Vector2 inBoundsVel;
+                            bool inBoundsClamped = CoopSyncController.ClampOutwardMapVelocity(
+                                new Vector2(1.5f, 0f), Vector2.zero, new Vector2(2.5f, 0f), out inBoundsVel);
+                            clientMapEquipSelfHealOk = (cmP2Act == rwP0)
+                                && !cmP2.EquipMenuOpen
+                                && cmP2Rb.bodyType == RigidbodyType2D.Dynamic
+                                && !cmP2Col.isTrigger
+                                && cmP1Rb.bodyType == RigidbodyType2D.Kinematic
+                                && cmP1Col.isTrigger
+                                && !inBoundsClamped
+                                && Mathf.Abs(inBoundsVel.x - 2.5f) < 0.05f;
+                        }
+                        finally
+                        {
+                            if (mapCurF2 != null) mapCurF2.SetValue(null, prevMap2);
+                            DestroyImmediate(cmP1Go);
+                            DestroyImmediate(cmP2Go);
+                            DestroyImmediate(cmRoot);
+                        }
+
+                        Sync.LogCurrentInputStateDiagnostic("VerifyEdgeCases");
+                    }
+                    finally
+                    {
+                        // Restore clean Host UDP session + inputs after Client role test
+                        Transport.HostUdp(26891);
+                        Transport.InjectTestPayload(CoopProtocol.BuildHandshake(
+                            1, 424242, (int)Weapon.level_weapon_peashot, 0, (int)Super.level_super_beam, 0, true, HandshakeStage.Hello, CoopProtocol.ModVersion));
+                        Sync.ForceMultiplayerPlayerTwoJoined(false);
+                        Sync.ConfigureLocalAndRemoteInputs();
+                    }
+                }
+
+                bool v137P2InputVerified = clientLevelInputRoutingOk
+                    && playerSlotsIntegrityOk
+                    && rewiredAutoReclaimOk
+                    && clientMapEquipSelfHealOk;
+
+                CupheadCoopBootstrapper.Log(string.Format(
+                    "[CoopDiag] v137P2InputVerified={0} (clientLvlRouting={1}, slotsIntegrity={2}, rewiredReclaim={3}, clientMapSelfHeal={4})",
+                    v137P2InputVerified,
+                    clientLevelInputRoutingOk,
+                    playerSlotsIntegrityOk,
+                    rewiredAutoReclaimOk,
+                    clientMapEquipSelfHealOk));
+
                 return string.Format(
-                    "{{\"ok\":true,\"pauseLeaveProtected\":{0},\"loadoutSynced\":{1},\"inventorySynced\":{2},\"kdPacketValid\":{3},\"eventsValid\":{4},\"levelReadyGateVerified\":{5},\"pauseSyncVerified\":{6},\"sceneRequestVerified\":{7},\"worldSaveMirrorVerified\":{8},\"dlcAndVersionGuardVerified\":{9},\"coldLaunchInviteVerified\":{10},\"autoReconnectVerified\":{11},\"knockoutGateVerified\":{12},\"localizationVerified\":{13},\"updateCheckParserVerified\":{14},\"mapBridgeRefreshVerified\":{15},\"noDeadPlayerCloneVerified\":{16},\"remoteDamageGuardAndDeathSyncVerified\":{17},\"bossPatternRngSyncVerified\":{18},\"richPresenceVerified\":{19},\"copyLogVerified\":{20},\"npcDialogueAutoPosVerified\":{21},\"staleDeathRetryGuardVerified\":{22},\"v130PacketsVerified\":{23},\"mapTetherAndBoatmanGuardVerified\":{24},\"v132FixesVerified\":{25},\"v133FixesVerified\":{26},\"v134FixesVerified\":{27},\"v135FixesVerified\":{28},\"v136FixesVerified\":{29}}}",
+                    "{{\"ok\":true,\"pauseLeaveProtected\":{0},\"loadoutSynced\":{1},\"inventorySynced\":{2},\"kdPacketValid\":{3},\"eventsValid\":{4},\"levelReadyGateVerified\":{5},\"pauseSyncVerified\":{6},\"sceneRequestVerified\":{7},\"worldSaveMirrorVerified\":{8},\"dlcAndVersionGuardVerified\":{9},\"coldLaunchInviteVerified\":{10},\"autoReconnectVerified\":{11},\"knockoutGateVerified\":{12},\"localizationVerified\":{13},\"updateCheckParserVerified\":{14},\"mapBridgeRefreshVerified\":{15},\"noDeadPlayerCloneVerified\":{16},\"remoteDamageGuardAndDeathSyncVerified\":{17},\"bossPatternRngSyncVerified\":{18},\"richPresenceVerified\":{19},\"copyLogVerified\":{20},\"npcDialogueAutoPosVerified\":{21},\"staleDeathRetryGuardVerified\":{22},\"v130PacketsVerified\":{23},\"mapTetherAndBoatmanGuardVerified\":{24},\"v132FixesVerified\":{25},\"v133FixesVerified\":{26},\"v134FixesVerified\":{27},\"v135FixesVerified\":{28},\"v136FixesVerified\":{29},\"v137P2InputVerified\":{30}}}",
                     pauseLeaveProtected ? "true" : "false",
                     loadoutSynced ? "true" : "false",
                     inventorySynced ? "true" : "false",
@@ -2165,7 +2334,8 @@ namespace CupheadCoop
                     v133FixesVerified ? "true" : "false",
                     v134FixesVerified ? "true" : "false",
                     v135FixesVerified ? "true" : "false",
-                    v136FixesVerified ? "true" : "false");
+                    v136FixesVerified ? "true" : "false",
+                    v137P2InputVerified ? "true" : "false");
             }
             catch (Exception ex)
             {
