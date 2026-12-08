@@ -61,7 +61,7 @@
 
 > **Note:** Both you and your friend must have a legitimate copy of Cuphead on Steam.
 
-1. Download the latest `CupheadCoop-v1.3.7.zip` from the [Releases](https://github.com/SHAIDERWOW/CupHeadCoop/releases) page (or from [Nexus Mods](https://www.nexusmods.com/cuphead/mods/219)).
+1. Download the latest `CupheadCoop-v1.3.8.zip` from the [Releases](https://github.com/SHAIDERWOW/CupHeadCoop/releases) page (or from [Nexus Mods](https://www.nexusmods.com/cuphead/mods/219)).
 2. Extract the contents of the `.zip` directly into your Cuphead game folder:
    - Default Steam path: `C:\Program Files (x86)\Steam\steamapps\common\Cuphead\`
 3. Verify that the following files are present in the folder next to `Cuphead.exe`:
@@ -107,6 +107,11 @@ If you or your friend want to remove the mod and return to pure vanilla Cuphead:
 | **`F9`** | Toggle in-game Mod Overlay & Mouse Cursor |
 | **`F5`** | Create Steam Lobby (when idle) / Open Steam Invite Overlay (when hosting) |
 | **`F6`** | Paste Lobby Code & Join (when idle) / Copy Lobby Code to Clipboard (when hosting) |
+
+### Optional Configuration (`doorstop_config.ini`)
+You can customize startup behavior under the `[CupheadCoop]` section in `doorstop_config.ini`:
+- `auto_open_overlay = true` (set to `false` to start with the overlay hidden; still opens anytime with **`F9`**)
+- `auto_check_updates = true` (set to `false` to disable automatic startup update checks)
 
 ---
 

@@ -61,7 +61,7 @@
 
 > **Observação:** Você e seu amigo precisam ter o jogo Cuphead original na Steam.
 
-1. Baixe o arquivo `CupheadCoop-v1.3.7.zip` na página de [Releases](https://github.com/SHAIDERWOW/CupHeadCoop/releases) (ou no [Nexus Mods](https://www.nexusmods.com/cuphead/mods/219)).
+1. Baixe o arquivo `CupheadCoop-v1.3.8.zip` na página de [Releases](https://github.com/SHAIDERWOW/CupHeadCoop/releases) (ou no [Nexus Mods](https://www.nexusmods.com/cuphead/mods/219)).
 2. Extraia o conteúdo do arquivo `.zip` diretamente dentro da pasta de instalação do seu Cuphead:
    - Caminho padrão da Steam: `C:\Program Files (x86)\Steam\steamapps\common\Cuphead\`
 3. Verifique se os arquivos abaixo estão na pasta junto com o `Cuphead.exe`:
@@ -107,6 +107,11 @@ Se você ou seu amigo quiserem remover o mod:
 | **`F9`** | Abre/fecha o Menu do Mod e o cursor do mouse |
 | **`F5`** | Cria a Sala Steam (se estiver desconectado) / Abre o convite de amigos da Steam (se for Host) |
 | **`F6`** | Cola o código da sala da área de transferência e entra / Copia o código da sala atual (se for Host) |
+
+### Configuração Opcional (`doorstop_config.ini`)
+Você pode personalizar o comportamento ao iniciar o jogo na seção `[CupheadCoop]` do `doorstop_config.ini`:
+- `auto_open_overlay = true` (mude para `false` para iniciar sem abrir o menu automaticamente; ainda abre a qualquer momento com **`F9`**)
+- `auto_check_updates = true` (mude para `false` para desativar a verificação automática de atualizações ao abrir o jogo)
 
 ---
 

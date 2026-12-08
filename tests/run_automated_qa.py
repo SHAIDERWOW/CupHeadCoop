@@ -80,10 +80,10 @@ def bridge_cmd(cmd: str, timeout: float = 5.0) -> dict:
 
 
 def build_handshake_payload(epoch: int = 1, rng_seed: int = 424242) -> bytes:
-    # PacketType.Handshake = 1, ProtocolVersion = 3, epoch, rng_seed, pWep, sWep, super, charm, hasDlc=1, stage=0 (Hello), version="1.3.7"
+    # PacketType.Handshake = 1, ProtocolVersion = 3, epoch, rng_seed, pWep, sWep, super, charm, hasDlc=1, stage=0 (Hello), version="1.3.8"
     return (
         struct.pack("<BIIiiiiiBB", 1, 3, epoch, rng_seed, 1456773641, 0, 1456815409, 1522153206, 1, 0)
-        + b"\x051.3.7"
+        + b"\x051.3.8"
     )
 
 
@@ -147,7 +147,7 @@ def main() -> int:
         "-coop-host-udp", "26891",
     ]
 
-    print("[QA] Launching isolated Cuphead test instance (1.3.7)...")
+    print("[QA] Launching isolated Cuphead test instance (1.3.8)...")
     reg_backup = backup_cuphead_registry()
     proc = subprocess.Popen(args, cwd=TEST_INSTALL_DIR)
 
@@ -268,10 +268,11 @@ def main() -> int:
         assert edge.get("v135FixesVerified") is True, "Expected v1.3.5 Strict 2-Phase LevelReadyGate (zero echo storm), Once-Per-Load RNG Guard, BossPhaseChange Pattern Preservation, 1-Step Generic Phase Advancement, Client Pre-Gate, and BossEntitySync Monotonic Tick Filter"
         assert edge.get("v136FixesVerified") is True, "Expected v1.3.6 Unified Overworld Anti-Clipping, NPC Dialogue Sync, Independent Shop Wallets, Baroness/Clown BossPatternSync, and Guest Anti-Lag Fixes"
         assert edge.get("v137P2InputVerified") is True, "Expected v1.3.7 Client P2 Rewired Input Routing, Auto-Reclaim, PlayerSlots Integrity, and Map Self-Heal"
+        assert edge.get("v138FixesVerified") is True, "Expected v1.3.8 MapEventNotification softlock fix, Boss summon sub-HP/MinMax allowlist, Run & Gun fast enemy/spawner sync, Map entry Idle_Down/early SceneSync, and doorstop_config.ini [CupheadCoop] parser"
 
         with open(LOG_FILE, "r", encoding="utf-8") as lf:
             log_text = lf.read()
-        assert "[CupheadCoopV1.3.7]" in log_text, "Expected [CupheadCoopV1.3.7] version tag in CupheadCoop.log"
+        assert "[CupheadCoopV1.3.8]" in log_text, "Expected [CupheadCoopV1.3.8] version tag in CupheadCoop.log"
         assert "[CoopDiag] SceneLoaded: The Root Pack [raw=scene_level_veggies" in log_text, "Expected official boss/stage name in [CoopDiag] SceneLoaded log"
         assert "[CoopDiag] InputState" in log_text, "Expected [CoopDiag] InputState diagnostic log entry in CupheadCoop.log"
         assert "[CoopDiag] TriggerManualFullResync executed" in log_text, "Expected [CoopDiag] TriggerManualFullResync diagnostic entry in CupheadCoop.log"

@@ -25,6 +25,8 @@ namespace CupheadCoop
         public CoopSyncController Sync { get; private set; }
 
         private bool _showMenu = true;
+        private bool _autoOpenOverlay = true;
+        private bool _autoCheckUpdates = true;
         private string _ipInput = "127.0.0.1";
         private string _portInput = "26891";
         private string _lobbyCodeInput = "";
@@ -97,6 +99,8 @@ namespace CupheadCoop
             _bridgeReqPath = Path.GetFullPath("coop_bridge_req.txt");
             _bridgeRespPath = Path.GetFullPath("coop_bridge_resp.json");
 
+            LoadDoorstopCoopConfig();
+            _showMenu = _autoOpenOverlay;
             ParseCommandLineArgs();
             StartAutomationBridge(_bridgePort);
             CupheadCoopBootstrapper.Log("CoopModManager v" + CoopProtocol.ModVersion + " initialized. Press F9 in-game to toggle Co-op Overlay.");
@@ -104,10 +108,139 @@ namespace CupheadCoop
 
         private void Start()
         {
-            if (!CoopOnlineInterface.TestModeNoSteamWrite)
+            if (_autoCheckUpdates && !CoopOnlineInterface.TestModeNoSteamWrite)
             {
                 StartCoroutine(CheckForModUpdateCoroutine());
             }
+        }
+
+        public static void ParseDoorstopCoopConfig(string iniContent, out bool autoOpenOverlay, out bool autoCheckUpdates)
+        {
+            autoOpenOverlay = true;
+            autoCheckUpdates = true;
+            if (string.IsNullOrEmpty(iniContent))
+                return;
+
+            bool inCupheadCoopSection = false;
+            string[] lines = iniContent.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.Length == 0 || line[0] == ';' || line[0] == '#')
+                    continue;
+
+                if (line[0] == '[')
+                {
+                    int closeIdx = line.IndexOf(']');
+                    if (closeIdx > 1)
+                    {
+                        string sectionName = line.Substring(1, closeIdx - 1).Trim();
+                        inCupheadCoopSection = string.Equals(sectionName, "CupheadCoop", StringComparison.OrdinalIgnoreCase);
+                    }
+                    else
+                    {
+                        inCupheadCoopSection = false;
+                    }
+                    continue;
+                }
+
+                if (!inCupheadCoopSection)
+                    continue;
+
+                int eqIdx = line.IndexOf('=');
+                if (eqIdx <= 0)
+                    continue;
+
+                string key = line.Substring(0, eqIdx).Trim();
+                string rawVal = line.Substring(eqIdx + 1).Trim();
+                int semiIdx = rawVal.IndexOf(';');
+                if (semiIdx >= 0) rawVal = rawVal.Substring(0, semiIdx).Trim();
+                int hashIdx = rawVal.IndexOf('#');
+                if (hashIdx >= 0) rawVal = rawVal.Substring(0, hashIdx).Trim();
+
+                bool parsed;
+                if (!TryParseConfigBool(rawVal, out parsed))
+                    continue;
+
+                if (string.Equals(key, "auto_open_overlay", StringComparison.OrdinalIgnoreCase))
+                    autoOpenOverlay = parsed;
+                else if (string.Equals(key, "auto_check_updates", StringComparison.OrdinalIgnoreCase))
+                    autoCheckUpdates = parsed;
+            }
+        }
+
+        private static bool TryParseConfigBool(string value, out bool result)
+        {
+            result = true;
+            if (string.IsNullOrEmpty(value))
+                return false;
+
+            if (string.Equals(value, "true", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(value, "1", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(value, "yes", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(value, "on", StringComparison.OrdinalIgnoreCase))
+            {
+                result = true;
+                return true;
+            }
+
+            if (string.Equals(value, "false", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(value, "0", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(value, "no", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(value, "off", StringComparison.OrdinalIgnoreCase))
+            {
+                result = false;
+                return true;
+            }
+
+            return false;
+        }
+
+        private void LoadDoorstopCoopConfig()
+        {
+            _autoOpenOverlay = true;
+            _autoCheckUpdates = true;
+            try
+            {
+                string iniPath = null;
+                try
+                {
+                    string asmLoc = typeof(CoopModManager).Assembly.Location;
+                    if (!string.IsNullOrEmpty(asmLoc))
+                    {
+                        string asmDir = Path.GetDirectoryName(asmLoc);
+                        if (!string.IsNullOrEmpty(asmDir))
+                        {
+                            string candidate = Path.Combine(asmDir, "doorstop_config.ini");
+                            if (File.Exists(candidate))
+                                iniPath = candidate;
+                        }
+                    }
+                }
+                catch { }
+
+                if (string.IsNullOrEmpty(iniPath))
+                {
+                    string cwdPath = Path.GetFullPath("doorstop_config.ini");
+                    if (File.Exists(cwdPath))
+                        iniPath = cwdPath;
+                }
+
+                if (!string.IsNullOrEmpty(iniPath) && File.Exists(iniPath))
+                {
+                    string content = File.ReadAllText(iniPath);
+                    bool autoOpen;
+                    bool autoUpdates;
+                    ParseDoorstopCoopConfig(content, out autoOpen, out autoUpdates);
+                    _autoOpenOverlay = autoOpen;
+                    _autoCheckUpdates = autoUpdates;
+                }
+            }
+            catch { }
+
+            CupheadCoopBootstrapper.Log(string.Format(
+                "[CoopDiag] Config loaded from doorstop_config.ini: auto_open_overlay={0}, auto_check_updates={1}",
+                _autoOpenOverlay, _autoCheckUpdates));
         }
 
         public bool IsPortugueseActive()
@@ -2303,8 +2436,331 @@ namespace CupheadCoop
                     rewiredAutoReclaimOk,
                     clientMapEquipSelfHealOk));
 
+                // 32. v1.3.8 Fixes Verification (Bug #1 MapEventNotification softlock & deferred End,
+                // Bug #2 Boss summon sub-HP & allowlisted MinMax collapse, Bug #3 Fast Enemy tag-bucket hook / distance filter / spawner trigger,
+                // Bug #4 Idle_Down & early Map SceneSync dedup, Feedback #5B/#5C doorstop_config.ini [CupheadCoop])
+                bool bug1MapNotifAndEndDrainOk = false;
+                bool bug2BossSummonSyncOk = false;
+                bool bug3RunGunEnemySyncOk = false;
+                bool bug4MapEntrySyncOk = false;
+                bool bug5DoorstopConfigOk = false;
+
+                // 32a. Bug #1: ForceDismissMapEventNotification + deferred End
+                GameObject testNotifParent = null;
+                GameObject testNotifGo = null;
+                MapEventNotification prevNotifCurrent = MapEventNotification.Current;
+                try
+                {
+                    // Host under an inactive parent so testNotifGo.activeSelf starts true without triggering MapEventNotification.Awake() on a synthetic component
+                    testNotifParent = new GameObject("V138_TestMapNotifParent");
+                    testNotifParent.SetActive(false);
+                    testNotifGo = new GameObject("V138_TestMapNotif");
+                    testNotifGo.transform.SetParent(testNotifParent.transform, false);
+                    CanvasGroup cg = testNotifGo.AddComponent<CanvasGroup>();
+                    MapEventNotification notif = testNotifGo.AddComponent<MapEventNotification>();
+                    System.Reflection.BindingFlags bfAll = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static;
+                    System.Reflection.FieldInfo fCg = typeof(MapEventNotification).GetField("canvasGroup", bfAll);
+                    System.Reflection.FieldInfo fShow = typeof(MapEventNotification).GetField("<showing>k__BackingField", bfAll);
+                    string[] all8Flags = new string[] { "tooltipShowing", "tooltipEquipShowing", "coinShowing", "superShowing", "dlcAvailableShowing", "ingredientShowing", "djimmiShowing", "sparkling" };
+                    if (fCg != null) fCg.SetValue(notif, cg);
+                    cg.alpha = 1f;
+                    if (fShow != null) fShow.SetValue(notif, true);
+                    for (int fi = 0; fi < all8Flags.Length; fi++)
+                    {
+                        System.Reflection.FieldInfo flagField = typeof(MapEventNotification).GetField(all8Flags[fi], bfAll);
+                        if (flagField != null) flagField.SetValue(notif, true);
+                    }
+                    bool wasActiveBefore = testNotifGo.activeSelf;
+                    bool dismissed = Sync.ForceDismissMapEventNotification(notif);
+                    bool notifClearedOk = wasActiveBefore
+                        && dismissed
+                        && !notif.showing
+                        && CoopSyncController.AreAllMapNotificationInnerFlagsFalse(notif)
+                        && Mathf.Approximately(cg.alpha, 0f)
+                        && !testNotifGo.activeSelf;
+
+                    // Verify deferred End does not clear non-empty _followerAdvanceQueue
+                    System.Reflection.FieldInfo fFollowerAct = typeof(CoopSyncController).GetField("_dialogueFollowerActive", bfAll);
+                    System.Reflection.FieldInfo fAdvQueue = typeof(CoopSyncController).GetField("_followerAdvanceQueue", bfAll);
+                    System.Reflection.FieldInfo fPendEnd = typeof(CoopSyncController).GetField("_followerPendingEnd", bfAll);
+                    System.Reflection.MethodInfo mApplyMapDlg = typeof(CoopSyncController).GetMethod("ApplyRemoteMapDialogueSync", bfAll);
+                    bool endDeferredOk = false;
+                    if (fFollowerAct != null && fAdvQueue != null && fPendEnd != null && mApplyMapDlg != null)
+                    {
+                        System.Collections.Generic.Queue<sbyte> q = fAdvQueue.GetValue(Sync) as System.Collections.Generic.Queue<sbyte>;
+                        if (q != null)
+                        {
+                            try
+                            {
+                                fFollowerAct.SetValue(Sync, true);
+                                q.Clear();
+                                q.Enqueue(0);
+                                fPendEnd.SetValue(Sync, false);
+                                mApplyMapDlg.Invoke(Sync, new object[] { MapDialogueSyncAction.End, 0, (byte)0, (sbyte)-1, 0f, 0f });
+                                endDeferredOk = (q.Count == 1) && (bool)fPendEnd.GetValue(Sync);
+                            }
+                            finally
+                            {
+                                q.Clear();
+                                fFollowerAct.SetValue(Sync, false);
+                                fPendEnd.SetValue(Sync, false);
+                            }
+                        }
+                    }
+
+                    bug1MapNotifAndEndDrainOk = notifClearedOk && endDeferredOk;
+                }
+                catch { }
+                finally
+                {
+                    try
+                    {
+                        System.Reflection.FieldInfo fCur = typeof(MapEventNotification).GetField("<Current>k__BackingField",
+                            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                        if (fCur != null) fCur.SetValue(null, prevNotifCurrent);
+                    }
+                    catch { }
+                    if (testNotifGo != null) UnityEngine.Object.DestroyImmediate(testNotifGo);
+                    if (testNotifParent != null) UnityEngine.Object.DestroyImmediate(testNotifParent);
+                }
+
+                // 32b. Bug #2: currentHp (FrogsLevelTallFirefly) + nested properties.health (BeeLevelQueenFollower) + allowlisted MinMax collapse
+                GameObject testSummonGo = null;
+                try
+                {
+                    testSummonGo = new GameObject("V138_TestSummons");
+                    testSummonGo.SetActive(false);
+                    System.Reflection.BindingFlags bfAll = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static;
+
+                    FrogsLevelTallFirefly firefly = testSummonGo.AddComponent<FrogsLevelTallFirefly>();
+                    System.Reflection.FieldInfo fFireflyHp = typeof(FrogsLevelTallFirefly).GetField("currentHp", bfAll);
+                    bool fireflyOk = false;
+                    if (fFireflyHp != null)
+                    {
+                        fFireflyHp.SetValue(firefly, 4f);
+                        float readHp;
+                        if (CoopSyncController.TryReadEntitySubHp(firefly, out readHp) && Mathf.Approximately(readHp, 4f))
+                        {
+                            if (CoopSyncController.TryWriteEntitySubHp(firefly, 1.5f)
+                                && CoopSyncController.TryReadEntitySubHp(firefly, out readHp)
+                                && Mathf.Approximately(readHp, 1.5f))
+                            {
+                                fireflyOk = true;
+                            }
+                        }
+                    }
+
+                    BeeLevelQueenFollower follower = testSummonGo.AddComponent<BeeLevelQueenFollower>();
+                    System.Reflection.FieldInfo fFollowerProps = typeof(BeeLevelQueenFollower).GetField("properties", bfAll);
+                    bool followerOk = false;
+                    if (fFollowerProps != null)
+                    {
+                        object propsInst = System.Runtime.Serialization.FormatterServices.GetUninitializedObject(fFollowerProps.FieldType);
+                        System.Reflection.FieldInfo fNestedHp = fFollowerProps.FieldType.GetField("health", bfAll);
+                        if (propsInst != null && fNestedHp != null)
+                        {
+                            fNestedHp.SetValue(propsInst, 7.5f);
+                            fFollowerProps.SetValue(follower, propsInst);
+                            float readHp;
+                            if (CoopSyncController.TryReadEntitySubHp(follower, out readHp) && Mathf.Approximately(readHp, 7.5f))
+                            {
+                                if (CoopSyncController.TryWriteEntitySubHp(follower, 2.5f)
+                                    && CoopSyncController.TryReadEntitySubHp(follower, out readHp)
+                                    && Mathf.Approximately(readHp, 2.5f))
+                                {
+                                    followerOk = true;
+                                }
+                            }
+                        }
+                    }
+
+                    // Allowlisted MinMax collapse on Veggies.Carrot WITHOUT touching Devil.Swoopers.launchAngle (GetFloatAt)
+                    bool minMaxAllowlistOk = false;
+                    LevelProperties.Veggies.State vegSrc = LevelProperties.Veggies.GetMode(Level.Mode.Normal).CurrentState;
+                    LevelProperties.Veggies.State vegDstA = LevelProperties.Veggies.GetMode(Level.Mode.Normal).CurrentState;
+                    LevelProperties.Veggies.State vegDstB = LevelProperties.Veggies.GetMode(Level.Mode.Normal).CurrentState;
+                    CoopSyncController.NormalizeAllStatePatternArrays(vegDstA, vegSrc, 777123, false);
+                    CoopSyncController.NormalizeAllStatePatternArrays(vegDstB, vegSrc, 777123, false);
+                    bool carrotCollapsedDeterministically = vegDstA.carrot.homingNumOfCarrots.min == vegDstA.carrot.homingNumOfCarrots.max
+                        && vegDstA.carrot.homingNumOfCarrots.min == vegDstB.carrot.homingNumOfCarrots.min
+                        && vegDstA.carrot.idleRange.min == vegDstA.carrot.idleRange.max
+                        && Mathf.Approximately(vegDstA.carrot.idleRange.min, vegDstB.carrot.idleRange.min);
+
+                    LevelProperties.Devil.State devSrc = LevelProperties.Devil.GetMode(Level.Mode.Normal).CurrentState;
+                    LevelProperties.Devil.State devDst = LevelProperties.Devil.GetMode(Level.Mode.Normal).CurrentState;
+                    CoopSyncController.NormalizeAllStatePatternArrays(devDst, devSrc, 777123, false);
+                    bool spreadAngleUntouched = devDst.swoopers.launchAngle.max > devDst.swoopers.launchAngle.min;
+                    minMaxAllowlistOk = carrotCollapsedDeterministically && spreadAngleUntouched;
+
+                    bug2BossSummonSyncOk = fireflyOk && followerOk && minMaxAllowlistOk;
+                }
+                catch { }
+                finally
+                {
+                    if (testSummonGo != null) UnityEngine.Object.DestroyImmediate(testSummonGo);
+                }
+
+                // 32c. Bug #3: fast "Enemy" tag-bucket hook, PlatformingLevel 350px distance filter, Client->Host EnemySync, Spawner OnStartTriggerHit/OnStopTriggerHit
+                GameObject testV138EnemyGo = null;
+                try
+                {
+                    System.Reflection.BindingFlags bfAll = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static;
+                    testV138EnemyGo = new GameObject("V138_TestTaggedEnemy");
+                    testV138EnemyGo.tag = "Enemy";
+                    testV138EnemyGo.transform.position = new Vector3(10f, 20f, 0f);
+                    DamageReceiver dr = testV138EnemyGo.AddComponent<DamageReceiver>();
+                    dr.type = DamageReceiver.Type.Enemy;
+
+                    int hookedTagged = Sync.HookTaggedEnemyDamageReceivers();
+                    Component resolvedOwner = CoopSyncController.ResolveDamageReceiverOwner(dr);
+                    int typeHash = 0;
+                    System.Reflection.MethodInfo mTypeHash = typeof(CoopSyncController).GetMethod("GetTypeStableHash", bfAll);
+                    if (mTypeHash != null && resolvedOwner != null)
+                        typeHash = (int)mTypeHash.Invoke(null, new object[] { resolvedOwner.GetType() });
+
+                    float farDist;
+                    DamageReceiver farMatch = Sync.FindBestMatchingEnemyReceiver(new EntityDamageEntry
+                    {
+                        TypeHash = typeHash,
+                        InstanceOrder = 0,
+                        DamageSourceByte = 0,
+                        Damage = 4f,
+                        PosX = 1010f,
+                        PosY = 20f
+                    }, true, out farDist);
+
+                    float nearDist;
+                    DamageReceiver nearMatch = Sync.FindBestMatchingEnemyReceiver(new EntityDamageEntry
+                    {
+                        TypeHash = typeHash,
+                        InstanceOrder = 0,
+                        DamageSourceByte = 0,
+                        Damage = 4f,
+                        PosX = 80f,
+                        PosY = 20f
+                    }, true, out nearDist);
+
+                    // Client->Host lethal EnemySync(isHostSnapshot = false)
+                    EnemySyncEntry[] clientKillEntries = new EnemySyncEntry[]
+                    {
+                        new EnemySyncEntry
+                        {
+                            EnemyKey = 999001,
+                            TypeHash = typeHash,
+                            PosX = 10f,
+                            PosY = 20f,
+                            Health = 4f,
+                            ScaleX = 1,
+                            StateFlags = 2
+                        }
+                    };
+                    byte[] clientKillPkt = CoopProtocol.BuildEnemySync(false, clientKillEntries, 1, uint.MaxValue);
+                    Sync.ApplyRemoteEnemySync(uint.MaxValue, false, clientKillEntries, 1);
+
+                    System.Reflection.FieldInfo fStartTrig = typeof(CoopSyncController).GetField("_spawnerOnStartTriggerHitMethod", bfAll);
+                    System.Reflection.FieldInfo fStopTrig = typeof(CoopSyncController).GetField("_spawnerOnStopTriggerHitMethod", bfAll);
+                    System.Reflection.MethodInfo mStartTrig = fStartTrig != null ? fStartTrig.GetValue(null) as System.Reflection.MethodInfo : null;
+                    System.Reflection.MethodInfo mStopTrig = fStopTrig != null ? fStopTrig.GetValue(null) as System.Reflection.MethodInfo : null;
+                    bool spawnerHandlesOk = (mStartTrig != null && mStartTrig.Name == "OnStartTriggerHit")
+                        && (mStopTrig != null && mStopTrig.Name == "OnStopTriggerHit");
+
+                    // Verify Host recent-kill sibling guard blocks jumping to an alive sibling after Enemy A already died
+                    bool recentKillGuardOk = false;
+                    try
+                    {
+                        Sync.ClearHostRecentPlatEnemyKills();
+                        Sync.RecordHostRecentPlatEnemyKill(typeHash, 10f, 20f);
+                        bool blocksFarSibling = Sync.ShouldSkipClientKillDueToRecentHostKill(typeHash, 15f, 20f, 180f);
+                        bool blocksNearerSibling = Sync.ShouldSkipClientKillDueToRecentHostKill(typeHash, 15f, 20f, 90f);
+                        bool allowsUnrelatedEnemy = !Sync.ShouldSkipClientKillDueToRecentHostKill(typeHash, 400f, 20f, 20f);
+                        recentKillGuardOk = blocksFarSibling && blocksNearerSibling && allowsUnrelatedEnemy;
+                    }
+                    finally
+                    {
+                        Sync.ClearHostRecentPlatEnemyKills();
+                    }
+
+                    bug3RunGunEnemySyncOk = (hookedTagged >= 1)
+                        && (farMatch == null)
+                        && (nearMatch == dr)
+                        && (clientKillPkt != null && clientKillPkt.Length > 8)
+                        && spawnerHandlesOk
+                        && recentKillGuardOk;
+                }
+                catch { }
+                finally
+                {
+                    if (testV138EnemyGo != null) UnityEngine.Object.DestroyImmediate(testV138EnemyGo);
+                }
+
+                // 32d. Bug #4: Idle_Down constant + early Host Map SceneSync dedup (no double-increment of _sceneLoadSequence)
+                try
+                {
+                    System.Reflection.BindingFlags bfAll = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static;
+                    System.Reflection.FieldInfo fSeq = typeof(CoopSyncController).GetField("_sceneLoadSequence", bfAll);
+                    System.Reflection.FieldInfo fLastScene = typeof(CoopSyncController).GetField("_lastSyncedScene", bfAll);
+                    System.Reflection.FieldInfo fSeed = typeof(CoopSyncController).GetField("_currentRngSeed", bfAll);
+                    System.Reflection.FieldInfo fEarlyName = typeof(CoopSyncController).GetField("_earlySentSceneName", bfAll);
+                    System.Reflection.FieldInfo fEarlySeq = typeof(CoopSyncController).GetField("_earlySentSceneLoadSeq", bfAll);
+                    System.Reflection.FieldInfo fEarlyTime = typeof(CoopSyncController).GetField("_earlySentSceneSyncTime", bfAll);
+                    int savedSeq = Sync.SceneLoadSequence;
+                    string savedLastScene = fLastScene != null ? (fLastScene.GetValue(Sync) as string ?? string.Empty) : string.Empty;
+                    int savedSeed = Sync.CurrentRngSeed;
+                    string savedEarlyName = fEarlyName != null ? (fEarlyName.GetValue(Sync) as string ?? string.Empty) : string.Empty;
+                    int savedEarlySeq = fEarlySeq != null ? (int)fEarlySeq.GetValue(Sync) : -1;
+                    float savedEarlyTime = fEarlyTime != null ? (float)fEarlyTime.GetValue(Sync) : -100f;
+                    try
+                    {
+                        bool sentEarly = Sync.BroadcastHostEarlyMapSceneSync("scene_level_veggies", (int)Levels.Veggies, (int)Level.Mode.Normal, false);
+                        int seqAfterEarly = Sync.SceneLoadSequence;
+                        bool firstConsume = Sync.ConsumeMatchingEarlySceneSync("scene_level_veggies");
+                        bool secondConsume = Sync.ConsumeMatchingEarlySceneSync("scene_level_veggies");
+                        bug4MapEntrySyncOk = (CoopSyncController.MapIdleStateName == "Idle_Down")
+                            && sentEarly
+                            && (seqAfterEarly == savedSeq + 1)
+                            && firstConsume
+                            && !secondConsume;
+                    }
+                    finally
+                    {
+                        if (fSeq != null) fSeq.SetValue(Sync, savedSeq);
+                        if (fLastScene != null) fLastScene.SetValue(Sync, savedLastScene);
+                        if (fSeed != null) fSeed.SetValue(Sync, savedSeed);
+                        if (fEarlyName != null) fEarlyName.SetValue(Sync, savedEarlyName);
+                        if (fEarlySeq != null) fEarlySeq.SetValue(Sync, savedEarlySeq);
+                        if (fEarlyTime != null) fEarlyTime.SetValue(Sync, savedEarlyTime);
+                    }
+                }
+                catch { }
+
+                // 32e. Feedback #5B/#5C: ParseDoorstopCoopConfig
+                try
+                {
+                    bool a1, u1, a2, u2, a3, u3;
+                    ParseDoorstopCoopConfig("[General]\nenabled = true\n[CupheadCoop]\n; comment\nauto_open_overlay = false\nauto_check_updates = false ; inline\n", out a1, out u1);
+                    ParseDoorstopCoopConfig("[General]\nenabled = true\n", out a2, out u2);
+                    ParseDoorstopCoopConfig("[CupheadCoop]\nAUTO_OPEN_OVERLAY = 0\n", out a3, out u3);
+                    bug5DoorstopConfigOk = (!a1 && !u1) && (a2 && u2) && (!a3 && u3);
+                }
+                catch { }
+
+                bool v138FixesVerified = bug1MapNotifAndEndDrainOk
+                    && bug2BossSummonSyncOk
+                    && bug3RunGunEnemySyncOk
+                    && bug4MapEntrySyncOk
+                    && bug5DoorstopConfigOk;
+
+                CupheadCoopBootstrapper.Log(string.Format(
+                    "[CoopDiag] v138FixesVerified={0} (bug1MapNotif={1}, bug2BossSummon={2}, bug3RunGun={3}, bug4MapEntry={4}, bug5Config={5})",
+                    v138FixesVerified,
+                    bug1MapNotifAndEndDrainOk,
+                    bug2BossSummonSyncOk,
+                    bug3RunGunEnemySyncOk,
+                    bug4MapEntrySyncOk,
+                    bug5DoorstopConfigOk));
+
                 return string.Format(
-                    "{{\"ok\":true,\"pauseLeaveProtected\":{0},\"loadoutSynced\":{1},\"inventorySynced\":{2},\"kdPacketValid\":{3},\"eventsValid\":{4},\"levelReadyGateVerified\":{5},\"pauseSyncVerified\":{6},\"sceneRequestVerified\":{7},\"worldSaveMirrorVerified\":{8},\"dlcAndVersionGuardVerified\":{9},\"coldLaunchInviteVerified\":{10},\"autoReconnectVerified\":{11},\"knockoutGateVerified\":{12},\"localizationVerified\":{13},\"updateCheckParserVerified\":{14},\"mapBridgeRefreshVerified\":{15},\"noDeadPlayerCloneVerified\":{16},\"remoteDamageGuardAndDeathSyncVerified\":{17},\"bossPatternRngSyncVerified\":{18},\"richPresenceVerified\":{19},\"copyLogVerified\":{20},\"npcDialogueAutoPosVerified\":{21},\"staleDeathRetryGuardVerified\":{22},\"v130PacketsVerified\":{23},\"mapTetherAndBoatmanGuardVerified\":{24},\"v132FixesVerified\":{25},\"v133FixesVerified\":{26},\"v134FixesVerified\":{27},\"v135FixesVerified\":{28},\"v136FixesVerified\":{29},\"v137P2InputVerified\":{30}}}",
+                    "{{\"ok\":true,\"pauseLeaveProtected\":{0},\"loadoutSynced\":{1},\"inventorySynced\":{2},\"kdPacketValid\":{3},\"eventsValid\":{4},\"levelReadyGateVerified\":{5},\"pauseSyncVerified\":{6},\"sceneRequestVerified\":{7},\"worldSaveMirrorVerified\":{8},\"dlcAndVersionGuardVerified\":{9},\"coldLaunchInviteVerified\":{10},\"autoReconnectVerified\":{11},\"knockoutGateVerified\":{12},\"localizationVerified\":{13},\"updateCheckParserVerified\":{14},\"mapBridgeRefreshVerified\":{15},\"noDeadPlayerCloneVerified\":{16},\"remoteDamageGuardAndDeathSyncVerified\":{17},\"bossPatternRngSyncVerified\":{18},\"richPresenceVerified\":{19},\"copyLogVerified\":{20},\"npcDialogueAutoPosVerified\":{21},\"staleDeathRetryGuardVerified\":{22},\"v130PacketsVerified\":{23},\"mapTetherAndBoatmanGuardVerified\":{24},\"v132FixesVerified\":{25},\"v133FixesVerified\":{26},\"v134FixesVerified\":{27},\"v135FixesVerified\":{28},\"v136FixesVerified\":{29},\"v137P2InputVerified\":{30},\"v138FixesVerified\":{31}}}",
                     pauseLeaveProtected ? "true" : "false",
                     loadoutSynced ? "true" : "false",
                     inventorySynced ? "true" : "false",
@@ -2335,7 +2791,8 @@ namespace CupheadCoop
                     v134FixesVerified ? "true" : "false",
                     v135FixesVerified ? "true" : "false",
                     v136FixesVerified ? "true" : "false",
-                    v137P2InputVerified ? "true" : "false");
+                    v137P2InputVerified ? "true" : "false",
+                    v138FixesVerified ? "true" : "false");
             }
             catch (Exception ex)
             {
