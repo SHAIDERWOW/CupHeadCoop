@@ -80,10 +80,10 @@ def bridge_cmd(cmd: str, timeout: float = 5.0) -> dict:
 
 
 def build_handshake_payload(epoch: int = 1, rng_seed: int = 424242) -> bytes:
-    # PacketType.Handshake = 1, ProtocolVersion = 3, epoch, rng_seed, pWep, sWep, super, charm, hasDlc=1, stage=0 (Hello), version="1.3.8"
+    # PacketType.Handshake = 1, ProtocolVersion = 4, epoch, rng_seed, pWep, sWep, super, charm, hasDlc=1, stage=0 (Hello), version="2.0.0"
     return (
-        struct.pack("<BIIiiiiiBB", 1, 3, epoch, rng_seed, 1456773641, 0, 1456815409, 1522153206, 1, 0)
-        + b"\x051.3.8"
+        struct.pack("<BIIiiiiiBB", 1, 4, epoch, rng_seed, 1456773641, 0, 1456815409, 1522153206, 1, 0)
+        + b"\x052.0.0"
     )
 
 
@@ -147,7 +147,15 @@ def main() -> int:
         "-coop-host-udp", "26891",
     ]
 
-    print("[QA] Launching isolated Cuphead test instance (1.3.8)...")
+    expect_harmony = True
+    for arg in sys.argv[1:]:
+        if arg == "--expect-harmony=false":
+            expect_harmony = False
+        elif arg == "--expect-harmony=true":
+            expect_harmony = True
+
+    mode_label = "Harmony ON" if expect_harmony else "Doorstop Pure Fallback"
+    print(f"[QA] Launching isolated Cuphead test instance (v2.0.0 - {mode_label})...")
     reg_backup = backup_cuphead_registry()
     proc = subprocess.Popen(args, cwd=TEST_INSTALL_DIR)
 
@@ -172,6 +180,14 @@ def main() -> int:
 
         print(f"[QA] Step 1 PASS - In-game bridge online: {json.dumps(status)}")
         assert status["role"] == "Host", f"Expected role=Host, got {status['role']}"
+        assert status["version"] == "2.0.0", f"Expected version=2.0.0, got {status.get('version')}"
+        if expect_harmony:
+            assert status.get("harmonyActive") is True, f"Expected harmonyActive=true, got {status}"
+            assert status.get("harmonyLoaded") is True, f"Expected harmonyLoaded=true, got {status}"
+            assert status.get("harmonyCorePatches", 0) >= 10, f"Expected >= 10 core patches, got {status}"
+        else:
+            assert status.get("harmonyActive") is False, f"Expected harmonyActive=false, got {status}"
+            assert status.get("harmonyLoaded") is False, f"Expected 0Harmony NOT loaded in AppDomain, got {status}"
 
         # 2. Inject Co-op Peer Handshake packet and verify Multiplayer activation
         hs_b64 = base64.b64encode(build_handshake_payload(1, 424242)).decode("ascii")
@@ -269,10 +285,15 @@ def main() -> int:
         assert edge.get("v136FixesVerified") is True, "Expected v1.3.6 Unified Overworld Anti-Clipping, NPC Dialogue Sync, Independent Shop Wallets, Baroness/Clown BossPatternSync, and Guest Anti-Lag Fixes"
         assert edge.get("v137P2InputVerified") is True, "Expected v1.3.7 Client P2 Rewired Input Routing, Auto-Reclaim, PlayerSlots Integrity, and Map Self-Heal"
         assert edge.get("v138FixesVerified") is True, "Expected v1.3.8 MapEventNotification softlock fix, Boss summon sub-HP/MinMax allowlist, Run & Gun fast enemy/spawner sync, Map entry Idle_Down/early SceneSync, and doorstop_config.ini [CupheadCoop] parser"
+        assert edge.get("v200HarmonyAndMenuVerified") is True, "Expected v2.0.0 15-key CoopConfig, CoopBossRng determinism, Protocol v4 bounds, and Harmony/Doorstop Pure isolation verified"
 
         with open(LOG_FILE, "r", encoding="utf-8") as lf:
             log_text = lf.read()
-        assert "[CupheadCoopV1.3.8]" in log_text, "Expected [CupheadCoopV1.3.8] version tag in CupheadCoop.log"
+        assert "[CupheadCoopV2.0.0]" in log_text, "Expected [CupheadCoopV2.0.0] version tag in CupheadCoop.log"
+        if expect_harmony:
+            assert "[CoopDiag] Harmony active" in log_text, "Expected [CoopDiag] Harmony active log in Harmony ON mode"
+        else:
+            assert "[CoopDiag] Harmony disabled by config" in log_text, "Expected [CoopDiag] Harmony disabled by config log in Doorstop Pure mode"
         assert "[CoopDiag] SceneLoaded: The Root Pack [raw=scene_level_veggies" in log_text, "Expected official boss/stage name in [CoopDiag] SceneLoaded log"
         assert "[CoopDiag] InputState" in log_text, "Expected [CoopDiag] InputState diagnostic log entry in CupheadCoop.log"
         assert "[CoopDiag] TriggerManualFullResync executed" in log_text, "Expected [CoopDiag] TriggerManualFullResync diagnostic entry in CupheadCoop.log"

@@ -329,6 +329,9 @@ namespace CupheadCoop
 
         public static PlayerStatePacket DeserializeFromBytes(byte[] data)
         {
+            if (data == null || data.Length < WireSize)
+                return new PlayerStatePacket();
+
             PlayerStatePacket pkt = new PlayerStatePacket();
             pkt.Tick = BitConverter.ToUInt32(data, 1);
             pkt.PlayerIdByte = data[5];
@@ -372,8 +375,8 @@ namespace CupheadCoop
 
     public static class CoopProtocol
     {
-        public const uint ProtocolVersion = 3;
-        public const string ModVersion = "1.3.8";
+        public const uint ProtocolVersion = 4;
+        public const string ModVersion = "2.0.0";
         public const byte LevelReadyGoFlag = 0x80;
 
         public static byte[] BuildHandshake(

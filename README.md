@@ -22,6 +22,14 @@
 - **🌐 Built-in Steam P2P (No Port Forwarding):**
   - Connect directly through your Steam Friends list or by sharing a 1-click Lobby Code with hotkeys (`F5` / `F6`). No VPNs, no router port forwarding.
   - Also includes a Direct UDP mode for offline LAN play.
+- **🧭 Native Main Menu "ONLINE CO-OP" Submenu (`CoopMainMenuUi`):**
+  - Integrated directly into Cuphead's Main Menu (`SlotSelectScreen`) with full **Controller, Keyboard, and Mouse** navigation.
+  - Host a Steam Lobby, invite friends, join with a clipboard code, or join **Friends Hosting Now** (`SteamFriends.GetFriendGamePlayed`) in 1 click without even opening the `F9` overlay!
+  - The **`F9`** technical overlay stays cleanly hidden by default (`auto_open_overlay = false`) and opens anytime for Resync, Ping diagnostics, Copy Log, Direct UDP/LAN, and Disconnect.
+- **🧬 Optional Harmony 2.2.2 Deep Sync Engine (`CoopHarmonyBridge` + `CoopBossRng`):**
+  - Isolates boss randomness into a zero-allocation deterministic PRNG (`CoopBossRng`) via a lazy per-boss transpiler plus hooks on `Rand`, `MinMax`, `PlayerManager.GetNext`/`GetRandom`, `DamageReceiver.Awake`/`TakeDamage`, `AbstractPlatformingLevelEnemy.OnParry`, and `SceneLoader.Load*`.
+  - Cosmetic audio/VFX particles never drift boss RNG, and enemy hitboxes/parries/scene transitions hook on frame 0 (0ms blind window).
+  - **100% Optional:** Set `use_harmony = false` in `doorstop_config.ini` (or remove `0Harmony.dll`) to run in pure Doorstop fallback mode (`0Harmony.dll` is never even loaded into memory).
 - **🌐 Dynamic Regionalization (PT-BR / EN) & Update Checker:**
   - Automatically matches your in-game language setting (Portuguese or English) across all menus and notices, with a manual quick-toggle button in the `F9` overlay.
   - **Session Player List & Instant Copy Feedback:** Shows connected players' Steam names, roles (`[Host]` / `[Player 2]`), and real-time ping (`ms`) in the `F9` overlay, plus 1-click **"Copy Code [F6]"** (`✔ Code Copied!`) and **"Copy Log (CupheadCoop.log)"** (`✔ Log Copied!`) buttons and standardized **GitHub (Feedback & Bugs)** & **Nexus Mods (Feedback & Bugs)** links.
@@ -51,9 +59,9 @@
   - **Cold-Launch Steam Invites (`+connect_lobby`) & Auto-Reconnect:** Supports accepting Steam invites even while Cuphead is closed (waiting until local saves initialize before joining) and automatically reconnects up to 3 times if the P2P connection drops briefly.
   - Fixes vanilla multi-player menu soft-locks when closing the Equip Card (`MapEquipUI`) or exiting Porkrind's Shop (`ShopScene`).
   - Blocks accidental "Remove Player 2" clicks in the Pause menu during online sessions.
-- **🧹 Clean & 100% Reversible:**
-  - Built on Unity Doorstop. **Never modifies or overwrites your original game files**.
-  - Effortless uninstallation: simply delete the 3 mod files to return to 100% vanilla anytime.
+- **🧹 Clean & 100% Reversible (No `.exe`, No Installer, No BepInEx):**
+  - Built on Unity Doorstop + optional `0Harmony.dll`. **Never modifies or overwrites your original game files**.
+  - Effortless uninstallation: simply delete the mod files to return to 100% vanilla anytime.
 
 ---
 
@@ -61,13 +69,14 @@
 
 > **Note:** Both you and your friend must have a legitimate copy of Cuphead on Steam.
 
-1. Download the latest `CupheadCoop-v1.3.8.zip` from the [Releases](https://github.com/SHAIDERWOW/CupHeadCoop/releases) page (or from [Nexus Mods](https://www.nexusmods.com/cuphead/mods/219)).
+1. Download the latest `CupheadCoop-v2.0.0.zip` from the [Releases](https://github.com/SHAIDERWOW/CupHeadCoop/releases) page (or from [Nexus Mods](https://www.nexusmods.com/cuphead/mods/219)).
 2. Extract the contents of the `.zip` directly into your Cuphead game folder:
    - Default Steam path: `C:\Program Files (x86)\Steam\steamapps\common\Cuphead\`
 3. Verify that the following files are present in the folder next to `Cuphead.exe`:
    - `winhttp.dll`
    - `doorstop_config.ini`
    - `CupheadCoop.dll`
+   - `0Harmony.dll` *(optional: enables native Main Menu Co-op and deep Harmony boss sync; can be disabled via `use_harmony = false`)*
 4. Start Cuphead normally through Steam!
 
 ---
@@ -75,43 +84,55 @@
 ## 🕹️ How to Play Online
 
 1. Launch Cuphead on Steam (both Host and Client).
-2. Press **`F9`** on the Title Screen or World Map to open the in-game **CupheadCoop Overlay**:
-   - The overlay shows your Steam API connection, ping, role, and lobby options.
+2. On Cuphead's **Main Menu**, select **`ONLINE CO-OP`** (navigable with Controller, Keyboard, or Mouse) or press **`F9`** anytime to open the technical overlay.
 
 ### Option A: Steam Friend Lobby (Recommended - Easiest)
-- **Host:** Press **`F5`** (or click **"1. CRIAR SALA STEAM - Host"**). Then press **`F6`** to copy the lobby code or click **"Convidar na Steam"** to invite your friend directly through the Steam Overlay.
-- **Client:** Copy the lobby code your friend sent you, press **`F6`** (or click **"Colar+Entrar"**) in the `F9` menu.
+- **Host:** Select **"Host Steam Lobby"** in the Main Menu `ONLINE CO-OP` submenu (or press **`F5`** in the `F9` overlay), then invite your friend on Steam or copy the lobby code.
+- **Client:** Select your friend directly under **"Friends Hosting Now"** in the `ONLINE CO-OP` submenu, accept their Steam invite, or paste their Lobby Code (`Join with Clipboard Code` / **`F6`** in `F9`).
 - **Ready!** Load into any save file. Player 2 spawns automatically as Mugman / Ms. Chalice!
 
 ### Option B: Direct UDP (LAN / Offline)
-- Host selects a port (default: `26891`) and clicks **Host UDP**.
-- Client types the Host's local IP and clicks **Join UDP**.
+- Open the technical overlay (**`F9`**), pick a port (default: `26891`), and click **Host UDP** / **Join UDP**.
 
 ---
 
 ## 🗑️ How to Uninstall
 
 If you or your friend want to remove the mod and return to pure vanilla Cuphead:
-1. Open your Cuphead game folder and simply delete the 3 mod files:
+1. Open your Cuphead game folder and delete the mod files:
    - `winhttp.dll`
    - `doorstop_config.ini`
    - `CupheadCoop.dll`
+   - `0Harmony.dll`
 2. That's it! Your original game files, saves, and DLC remain 100% untouched.
 
 ---
 
-## ⌨️ Hotkeys & Shortcuts
+## ⌨️ Hotkeys & Configuration (`doorstop_config.ini`)
 
-| Key | Action |
-| :---: | :--- |
-| **`F9`** | Toggle in-game Mod Overlay & Mouse Cursor |
-| **`F5`** | Create Steam Lobby (when idle) / Open Steam Invite Overlay (when hosting) |
-| **`F6`** | Paste Lobby Code & Join (when idle) / Copy Lobby Code to Clipboard (when hosting) |
+| Default Key | INI Option | Action |
+| :---: | :--- | :--- |
+| **`F9`** | `overlay_key` | Toggle in-game Technical Overlay & Mouse Cursor |
+| **`F5`** | `host_key` | Create Steam Lobby (when idle) / Open Steam Invite Overlay (when hosting) |
+| **`F6`** | `join_key` | Paste Lobby Code & Join (when idle) / Copy Lobby Code (when hosting) |
 
-### Optional Configuration (`doorstop_config.ini`)
-You can customize startup behavior under the `[CupheadCoop]` section in `doorstop_config.ini`:
-- `auto_open_overlay = true` (set to `false` to start with the overlay hidden; still opens anytime with **`F9`**)
-- `auto_check_updates = true` (set to `false` to disable automatic startup update checks)
+All options live under the `[CupheadCoop]` section in `doorstop_config.ini`:
+
+| Key | Default | Description |
+| :--- | :---: | :--- |
+| `use_harmony` | `true` | Enable optional `0Harmony.dll` engine (`false` = pure Doorstop mode, `0Harmony.dll` never loads) |
+| `enable_main_menu_coop` | `true` | Inject native `ONLINE CO-OP` submenu into Cuphead's Main Menu |
+| `auto_open_overlay` | `false` | Auto-open the `F9` overlay on startup (auto-falls back to `true` if Main Menu Co-op is disabled) |
+| `auto_hide_overlay_in_level` | `true` | Auto-close the `F9` overlay when entering a boss or Run & Gun level |
+| `auto_check_updates` | `true` | Silently check GitHub Releases for newer versions on startup |
+| `language` | `auto` | UI language: `auto` (follows Cuphead's 12 languages) or `en`, `pt`, `fr`, `it`, `de`, `es`, `es-la`, `ko`, `ru`, `pl`, `ja`, `zh` |
+| `overlay_key` / `host_key` / `join_key` | `F9` / `F5` / `F6` | Custom Unity `KeyCode` hotkeys |
+| `show_ping_hud` | `false` | Show a compact `Ping: XX ms` counter in the top-right corner when connected |
+| `default_udp_port` | `26891` | Default Direct UDP / LAN port (`1024..65535`) |
+| `last_udp_ip` | `127.0.0.1` | Default Direct UDP / LAN IP address (read-only from INI) |
+| `auto_reconnect_attempts` | `3` | Automatic Steam P2P reconnect attempts on drop (`0..10`) |
+| `steam_rich_presence` | `true` | Show current boss/island in Steam Friends Rich Presence |
+| `enable_debug_logs` | `false` | Write verbose Harmony & sync diagnostics to `CupheadCoop.log` |
 
 ---
 
@@ -154,6 +175,7 @@ C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe /nologo /noconfig /targe
   /r:<managed_dir>\Assembly-CSharp.dll `
   /r:<managed_dir>\Assembly-CSharp-firstpass.dll `
   /r:<managed_dir>\Rewired_Core.dll `
+  /r:local\deps\0Harmony.dll `
   src\CupheadCoop\*.cs
 ```
 
@@ -181,5 +203,6 @@ python tests/run_automated_qa.py
 
 - Released under the [MIT License](LICENSE).
 - Powered by [Unity Doorstop](https://github.com/NeighbourhoodRevival/UnityDoorstop).
+- Optional runtime patching powered by [Harmony 2.2.2](https://github.com/pardeike/Harmony) (MIT License, by Andreas Pardeike).
 - Research & guidelines inspired by [coop-anything](https://github.com/cranebeaker/coop-anything).
 - Cuphead is a registered trademark of **Studio MDHR Entertainment Inc.** This project is an independent open-source modification and is not affiliated with or endorsed by Studio MDHR.

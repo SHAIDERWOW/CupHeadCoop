@@ -1219,6 +1219,15 @@ namespace CupheadCoop
             _consecutiveRemoteNotShootingPackets = 0;
             _lastSyncedRemoteHealth = -1;
             _clientEnemySmoothTargets.Clear();
+            _pendingRetryEntityDamages.Clear();
+            _pendingOutboundEntityDamage.Clear();
+            _clientTrackedParryableEnemies.Clear();
+            _clientSentKilledEnemyIds.Clear();
+            _hostRecentPlatEnemyKills.Clear();
+            _wasHostMapSceneLoading = false;
+            _earlySentSceneName = string.Empty;
+            _earlySentSceneLoadSeq = -1;
+            CoopBossRng.SetActive(false);
             ReleaseLevelReadyGate();
             if (_isPausedByPauseSync)
             {
@@ -1251,6 +1260,11 @@ namespace CupheadCoop
         public void OnSceneLoaded(string sceneName)
         {
             EnsureOnlineWrapper();
+            if (string.IsNullOrEmpty(sceneName) || sceneName.IndexOf("slot_select", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                CoopMainMenuUi.ResetState();
+            }
+            CoopBossRng.SetActive(_transport.IsConnected && Level.Current != null);
 
             // Issue #6 (v1.3.1): Returning to the Title Screen after entering gameplay automatically closes the lobby.
             // Never close the lobby on scene_slot_select (where the Host selects which save slot to load!).
@@ -1395,17 +1409,6 @@ namespace CupheadCoop
             _lastSyncedRemoteHealth = -1;
             _lastRemoteWeaponActivityTime = -100f;
             _pendingOutboundEntityDamage.Clear();
-            _seenTaggedEnemyGoIds.Clear();
-            _ignoredRemoteEnemyProjIds.Clear();
-            _cachedRemotePuppetColsId = 0;
-            _cachedRemotePuppetCols = null;
-            _nextTagBucketDamageRefreshTime = 0f;
-            _flushEntityDamageImmediately = false;
-            _pendingRetryEntityDamages.Clear();
-            _clientTrackedParryableEnemies.Clear();
-            _clientSentKilledEnemyIds.Clear();
-            _clientLastLocalParryActiveTime = -100f;
-            _hostRecentPlatEnemyKills.Clear();
             _hostBossSubHpByInstance.Clear();
             _hostBossTypeByInstance.Clear();
             _hostBossPosByInstance.Clear();
@@ -1631,8 +1634,9 @@ namespace CupheadCoop
             }
 
             // Per-tick gameplay monitors (batch outbound EntityDamageSync every 4 ticks = 15 Hz, or immediately on lethal hits)
+            CoopBossRng.SetActive(_transport.IsConnected && Level.Current != null && !Level.Current.Ending && !Level.Won);
             NeutralizeRemotePuppetProjectiles(false);
-            if (Level.Current != null && !(Level.Current is MausoleumLevel) && (_localTick % 2 == 0))
+            if (!CoopHarmonyBridge.IsActive && Level.Current != null && !(Level.Current is MausoleumLevel) && (_localTick % 2 == 0))
             {
                 HookTaggedEnemyDamageReceivers();
             }
@@ -1859,11 +1863,21 @@ namespace CupheadCoop
         public bool SynchronizeBossPropertiesRng(int seed, bool force = false)
         {
             _currentRngSeed = NormalizeRngSeed(seed);
+            CoopBossRng.Seed(_currentRngSeed);
 
             if (Level.Current == null)
             {
                 UnityEngine.Random.InitState(_currentRngSeed);
                 return false;
+            }
+
+            if (CoopHarmonyBridge.IsActive)
+            {
+                CoopHarmonyBridge.EnsureLevelTranspiled(Level.Current);
+                if (_transport.IsConnected || force)
+                {
+                    CoopBossRng.SetActive(true);
+                }
             }
 
             int lvlInstId = Level.Current.GetInstanceID();
@@ -2356,6 +2370,21 @@ namespace CupheadCoop
             }
             CupheadCoopBootstrapper.Log("[CoopDiag] Host sent early Map SceneSync -> " + targetScene + " (seq=" + _sceneLoadSequence + ")");
             return true;
+        }
+
+        public void OnHarmonySceneLoadStarted(string targetScene)
+        {
+            if (!_transport.IsConnected || _transport.Role != CoopRole.Host || _applyingRemoteSceneLoad)
+                return;
+            if (Map.Current == null || _wasHostMapSceneLoading || string.IsNullOrEmpty(targetScene))
+                return;
+
+            int levelId = (int)SceneLoader.CurrentLevel;
+            int diffMode = (int)Level.CurrentMode;
+            if (BroadcastHostEarlyMapSceneSync(targetScene, levelId, diffMode, true))
+            {
+                _wasHostMapSceneLoading = true;
+            }
         }
 
         internal bool ConsumeMatchingEarlySceneSync(string sceneName)
@@ -8969,6 +8998,11 @@ namespace CupheadCoop
 
         private void AttachDamageReceiverDelegates(DamageReceiver r)
         {
+            // When Harmony is active, Prefix/Postfix on DamageReceiver.TakeDamage guarantees strict
+            // [PreGate -> Boss OnDamageTaken -> PostRestore + SendDamage] ordering without mutating delegate chains.
+            if (CoopHarmonyBridge.IsActive)
+                return;
+
             DamageReceiver captured = r;
             DamageReceiver.OnDamageTakenHandler preGate = delegate(DamageDealer.DamageInfo info)
             {
@@ -9263,6 +9297,99 @@ namespace CupheadCoop
             };
             byte[] pkt = CoopProtocol.BuildEnemySync(false, killArr, 1, uint.MaxValue);
             _transport.Send(pkt, true);
+        }
+
+        public bool OnHarmonyEnemyReceiverAwake(DamageReceiver r)
+        {
+            if (r == null || r.type != DamageReceiver.Type.Enemy)
+                return false;
+            if (!_transport.IsConnected && !CoopOnlineInterface.TestModeNoSteamWrite)
+                return false;
+            if (Level.Current == null && !CoopOnlineInterface.TestModeNoSteamWrite)
+                return false;
+
+            try
+            {
+                int id = r.GetInstanceID();
+                if (_hookedDamageReceivers.ContainsKey(id))
+                    return false;
+
+                EnsureFastReflectionHandles();
+                Component owner = ResolveDamageReceiverOwner(r);
+                int ownerTypeHash = GetTypeStableHash(owner != null ? owner.GetType() : r.GetType());
+                bool isMinion = IsNonBossMinionOwner(owner);
+                _receiverOwnerCache[id] = new CachedReceiverOwnerInfo
+                {
+                    Owner = owner,
+                    OwnerTypeHash = ownerTypeHash,
+                    IsNonBossMinion = isMinion
+                };
+
+                byte order = 0;
+                for (int i = 0; i < _cachedEnemyReceivers.Count; i++)
+                {
+                    CachedEnemyReceiverEntry existing = _cachedEnemyReceivers[i];
+                    if (existing.Receiver != null && existing.OwnerTypeHash == ownerTypeHash && existing.InstanceId < id)
+                        order++;
+                }
+
+                CachedEnemyReceiverEntry entry = new CachedEnemyReceiverEntry
+                {
+                    Receiver = r,
+                    Owner = owner,
+                    InstanceId = id,
+                    OwnerTypeHash = ownerTypeHash,
+                    InstanceOrder = order,
+                    IsNonBossMinion = isMinion
+                };
+                _cachedEnemyReceivers.Add(entry);
+                _cachedEnemyReceiverById[id] = entry;
+                _hookedDamageReceivers[id] = r;
+                AttachDamageReceiverDelegates(r);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public bool IsEnemyReceiverHooked(DamageReceiver r)
+        {
+            return r != null && _hookedDamageReceivers.ContainsKey(r.GetInstanceID());
+        }
+
+        public void OnHarmonyBeforeEnemyTakeDamage(DamageReceiver r, DamageDealer.DamageInfo info)
+        {
+            if (r == null || r.type != DamageReceiver.Type.Enemy || info == null)
+                return;
+            if (!_hookedDamageReceivers.ContainsKey(r.GetInstanceID()))
+            {
+                OnHarmonyEnemyReceiverAwake(r);
+            }
+            PreGateClientEnemyDamage(r, info);
+        }
+
+        public void OnHarmonyAfterEnemyTakeDamage(DamageReceiver r, DamageDealer.DamageInfo info)
+        {
+            PostRestoreClientEnemyDamage();
+            OnLocalEnemyDamageTaken(r, info);
+        }
+
+        public void OnHarmonyPlatformingEnemyParried(AbstractPlatformingLevelEnemy enemy, AbstractPlayerController player)
+        {
+            if (!_transport.IsConnected || _transport.Role != CoopRole.Client || _applyingRemoteEntityDamage || enemy == null)
+                return;
+            if (player != null && player.id != GetLocalPlayerId())
+                return;
+
+            try
+            {
+                Vector3 pos = enemy.transform.position;
+                int typeHash = GetTypeStableHash(enemy.GetType());
+                SendClientPlatformingEnemyKill(enemy.GetInstanceID(), typeHash, pos.x, pos.y, 999f);
+            }
+            catch { }
         }
 
         private void MonitorClientPlatformingParryKills()
@@ -13075,17 +13202,6 @@ namespace CupheadCoop
             _lastSyncedRemoteHealth = -1;
             _lastRemoteWeaponActivityTime = -100f;
             _pendingOutboundEntityDamage.Clear();
-            _seenTaggedEnemyGoIds.Clear();
-            _ignoredRemoteEnemyProjIds.Clear();
-            _cachedRemotePuppetColsId = 0;
-            _cachedRemotePuppetCols = null;
-            _nextTagBucketDamageRefreshTime = 0f;
-            _flushEntityDamageImmediately = false;
-            _pendingRetryEntityDamages.Clear();
-            _clientTrackedParryableEnemies.Clear();
-            _clientSentKilledEnemyIds.Clear();
-            _clientLastLocalParryActiveTime = -100f;
-            _hostRecentPlatEnemyKills.Clear();
             _hostBossSubHpByInstance.Clear();
             _hostBossTypeByInstance.Clear();
             _hostBossPosByInstance.Clear();
@@ -13103,6 +13219,15 @@ namespace CupheadCoop
                 HookLevelActionField(_hookedLevel, "OnPreWinEvent", new Action(OnLocalLevelPreWin));
                 HookLevelActionField(_hookedLevel, "OnWinEvent", new Action(OnLocalLevelWin));
                 HookLevelActionField(_hookedLevel, "OnStateChangedEvent", new Action(OnLocalBossPhaseChanged));
+                if (CoopHarmonyBridge.IsActive)
+                {
+                    CoopHarmonyBridge.EnsureLevelTranspiled(_hookedLevel);
+                }
+                if (_transport.IsConnected)
+                {
+                    CoopBossRng.Seed(_currentRngSeed);
+                    CoopBossRng.SetActive(true);
+                }
                 HookEnemyDamageReceivers();
 
                 if (isSameSceneReload && !_applyingRemoteSceneLoad)
@@ -13170,6 +13295,7 @@ namespace CupheadCoop
             int phaseSeed = NormalizeRngSeed(_currentRngSeed ^ (((int)_localTick + 1) * 0x45D9F));
             _currentRngSeed = phaseSeed;
             UnityEngine.Random.InitState(_currentRngSeed);
+            CoopBossRng.Seed(_currentRngSeed);
             float dmg = Level.Current.timeline != null ? Level.Current.timeline.damage : 0f;
             float bossHp = GetBossPropertiesHealth();
             byte stateIdxByte = (byte)Mathf.Clamp(GetBossPropertiesStateIndex(), 0, 255);
@@ -14645,6 +14771,7 @@ namespace CupheadCoop
                         // patterns[] / string[]!). Apply identical masked seed to UnityEngine.Random.InitState only!
                         _currentRngSeed = NormalizeRngSeed(intVal);
                         UnityEngine.Random.InitState(_currentRngSeed);
+                        CoopBossRng.Seed(_currentRngSeed);
                         if (valB >= 0f)
                         {
                             _lastHostBossCurrentHealth = valB;

@@ -53,7 +53,9 @@ namespace CupheadCoop
             try
             {
                 _logPath = Path.GetFullPath("CupheadCoop.log");
+                CoopConfig.Load();
                 Log("CupheadCoopBootstrapper.InitializeEarly() invoked by Doorstop (v" + CoopProtocol.ModVersion + ")!");
+                Log("[CoopDiag] Config: " + CoopConfig.FormatSummary());
 
                 AppDomain.CurrentDomain.AssemblyLoad += OnAssemblyLoad;
                 AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
@@ -118,6 +120,7 @@ namespace CupheadCoop
             SceneManager.sceneLoaded += OnSceneLoaded;
             Application.logMessageReceived += OnUnityLogMessageReceived;
             Log("Hooked SceneManager.sceneLoaded and Application.logMessageReceived successfully.");
+            CoopHarmonyBridge.TryInstall();
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -254,6 +257,14 @@ namespace CupheadCoop
                     _logWriter = null;
                 }
             }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static void LogDebug(string message)
+        {
+            if (!CoopConfig.EnableDebugLogs)
+                return;
+            Log(message);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]

@@ -7,6 +7,13 @@ using Steamworks;
 
 namespace CupheadCoop
 {
+    public struct SteamFriendLobbyInfo
+    {
+        public string FriendName;
+        public ulong FriendSteamId;
+        public ulong LobbyId;
+    }
+
     public class CoopNetworkTransport
     {
         private const int SteamChannelUnreliable = 0;
@@ -19,7 +26,7 @@ namespace CupheadCoop
         private const byte UdpFlagReliable = 0x80;
         private const byte UdpFlagUnreliable = 0x00;
 
-        private const int MaxAutoReconnectAttempts = 3;
+        private static int MaxAutoReconnectAttempts { get { return CoopConfig.AutoReconnectAttempts; } }
         private const double AutoReconnectIntervalSeconds = 3.0;
         private const double SteamTimeoutSeconds = 15.0;
 
@@ -199,6 +206,46 @@ namespace CupheadCoop
                 return;
 
             SteamFriends.ActivateGameOverlayInviteDialog(CurrentLobbyId);
+        }
+
+        public void GetFriendsHostingCupheadLobbies(List<SteamFriendLobbyInfo> results)
+        {
+            if (results == null)
+                return;
+            results.Clear();
+
+            if (!IsSteamInitialized())
+                return;
+
+            try
+            {
+                AppId_t localAppId = SteamUtils.GetAppID();
+                int friendCount = SteamFriends.GetFriendCount(EFriendFlags.k_EFriendFlagImmediate);
+                for (int i = 0; i < friendCount; i++)
+                {
+                    CSteamID friendId = SteamFriends.GetFriendByIndex(i, EFriendFlags.k_EFriendFlagImmediate);
+                    FriendGameInfo_t gameInfo;
+                    if (!SteamFriends.GetFriendGamePlayed(friendId, out gameInfo))
+                        continue;
+                    if (gameInfo.m_gameID.AppID() != localAppId)
+                        continue;
+                    if (!gameInfo.m_steamIDLobby.IsValid() || gameInfo.m_steamIDLobby.m_SteamID == 0)
+                        continue;
+                    if (CurrentLobbyId.IsValid() && gameInfo.m_steamIDLobby == CurrentLobbyId)
+                        continue;
+
+                    string persona = SteamFriends.GetFriendPersonaName(friendId);
+                    if (string.IsNullOrEmpty(persona))
+                        persona = "Steam Friend";
+
+                    SteamFriendLobbyInfo entry;
+                    entry.FriendName = persona;
+                    entry.FriendSteamId = friendId.m_SteamID;
+                    entry.LobbyId = gameInfo.m_steamIDLobby.m_SteamID;
+                    results.Add(entry);
+                }
+            }
+            catch { }
         }
 
         public void JoinSteamLobby(ulong lobbyIdULong)
@@ -386,9 +433,10 @@ namespace CupheadCoop
                 return;
             }
 
-            if (Role == CoopRole.Client && UsingSteamP2P && _lastJoinedLobbyId != 0 && !_suppressAutoReconnect)
+            int maxAttempts = MaxAutoReconnectAttempts;
+            if (Role == CoopRole.Client && UsingSteamP2P && _lastJoinedLobbyId != 0 && !_suppressAutoReconnect && maxAttempts > 0)
             {
-                _autoReconnectAttemptsLeft = MaxAutoReconnectAttempts;
+                _autoReconnectAttemptsLeft = maxAttempts;
                 _nextAutoReconnectUtc = DateTime.UtcNow.AddSeconds(AutoReconnectIntervalSeconds);
                 StatusMessage = "Conexao oscilou (" + reason + "). Reconectando sozinho (" + _autoReconnectAttemptsLeft + "x)...";
                 CupheadCoopBootstrapper.Log(StatusMessage);
@@ -645,7 +693,12 @@ namespace CupheadCoop
             {
                 drained++;
                 if (msgSize == 0)
-                    break;
+                {
+                    uint discardRead;
+                    CSteamID discardSender;
+                    SteamNetworking.ReadP2PPacket(_steamRecvBuffer, (uint)_steamRecvBuffer.Length, out discardRead, out discardSender, channel);
+                    continue;
+                }
 
                 int needed = (int)msgSize;
                 EnsureBufferCapacity(ref _steamRecvBuffer, needed);
